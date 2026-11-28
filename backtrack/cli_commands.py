@@ -16,7 +16,9 @@ from backbone import output as out
 from backbone.prompt import core as pc
 from backbone import timefmt, ui
 from backtrack.lyrics.files import FORMATS as _LYRIC_FORMATS
+from backtrack.convert import FORMATS as _CONVERT_FORMATS
 from backtrack.config import setting
+from backtrack import tuning as tune
 from backtrack.id3.tag_formats import kind as tag_kind, load_id3
 from backbone.log import quietly
 
@@ -74,14 +76,19 @@ def _track_cells(row: dict) -> list:
 
 
 def _filtered(ctx: Ctx) -> list:
-    """The library narrowed by the --artist / --album / --genre filters.
+    """The library narrowed by the --artist / --album / --genre filters, and
+    to the --library directories when given.
 
     Matching is case-insensitive and substring, which is what a hand-typed
     filter wants; `search` is there when a fuzzy match is wanted instead.
     """
-    from backtrack.music_library import split_tag_values
+    from backtrack.config import music_dirs
+    from backtrack.music_library import library_of, split_tag_values
 
     songs = ctx.library
+    if ctx.args.library:
+        dirs = music_dirs(ctx.config)
+        songs = [s for s in songs if library_of(s.get('path', ''), dirs)]
     for field, value in (('artist', ctx.args.artist), ('album', ctx.args.album),
                          ('genre', ctx.args.genre)):
         if not value:
@@ -447,7 +454,7 @@ _FILTERS = [
 
 # --- tags -------------------------------------------------------------------
 
-def _targets_or_filter(ctx: Ctx) -> list[str]:
+def _targets_or_filter(ctx: Ctx, whole_library: bool = False) -> list[str]:
     """The files a tag or bulk command acts on.
 
     In order: explicit paths, then the --artist / --album / --genre filters
@@ -458,36 +465,39 @@ def _targets_or_filter(ctx: Ctx) -> list[str]:
 
     A command that narrows to nothing returns nothing, and its caller reports a
     usage error: "it did nothing" and "it matched nothing" are different things
-    to a script.
+    to a script. `whole_library`: --library alone picks every track in it.
     """
     explicit = ctx.targets(allow_stdin=False)
     if explicit:
         return explicit
-    if any(getattr(ctx.args, f, None) for f in ('artist', 'album', 'genre')):
+    if any(getattr(ctx.args, f, None) for f in ('artist', 'album', 'genre')) or (whole_library and ctx.args.library):
         return [s['path'] for s in _filtered(ctx) if s.get('path')]
     return out.read_stdin_paths()
 
 
 def _tag_rows(path: str) -> list[dict]:
     """Every tag in one file, as the rows both modes are built from: ID3
-    frames, or an m4a's atoms and a FLAC/Ogg file's comments as keys."""
-    from backtrack.id3.tag_handler import display_tag_id, summarize_tag_value
+    frames, an m4a's atoms or a FLAC/Ogg file's comments, each named the same
+    way through tag_facts, so one tag reads alike whatever it is sitting in."""
+    from backtrack.id3 import tag_formats as tf
+    from backtrack.id3.tag_handler import summarize_tag_value, tag_facts
     from backtrack.id3.tag_registry import get_preferred_tag_name
 
-    if tag_kind(path) != 'id3':
-        from backtrack.id3 import tag_formats as tf
-        return [{'path': path, 'tag': key, 'name': tf.label_for(tag_kind(path), key),
-                 'value': "; ".join(ui.one_line(v, "\\") for v in values)}
-                for key, values in tf.kv_items(tf.open_tags(path)[0])]
-    audio = load_id3(path)
+    k = tag_kind(path)
+    audio = load_id3(path) if k == 'id3' else None
+    items = ([(key, None) for key in sorted(audio.keys())] if audio is not None
+             else tf.kv_items(tf.open_tags(path)[0]))
     rows = []
-    for key in sorted(audio.keys()):
-        tag_id = display_tag_id(key)
+    for key, values in items:
+        shown, name, _category, frame = tag_facts(k, key)
         rows.append({
             'path': path,
-            'tag': tag_id,
-            'name': get_preferred_tag_name(tag_id.split(':')[0]) or '',
-            'value': summarize_tag_value(key, audio[key], display=True),
+            'tag': shown,
+            # The name the user chose for this tag in Settings, which the
+            # registry keys by frame, now reaches every format through it.
+            'name': (get_preferred_tag_name(frame.split(':')[0]) if frame else '') or name,
+            'value': (summarize_tag_value(key, audio[key], display=True) if values is None
+                      else "; ".join(ui.one_line(v, "\\") for v in values)),
         })
     return rows
 
@@ -1498,6 +1508,36 @@ def _lyrics_export(ctx: Ctx) -> int:
     return out.OK
 
 
+def _each_track(paths: list, title: str, one, tries: int = 1, finished=None) -> int:
+    """`one(path)` on each of `paths`, which returns (ok, line, report): whether
+    it went right, a line saying what came of it, and what prints that here.
+    One that went wrong is tried again after the rest, up to `tries` times in
+    all (backbone.tasks.retried); `finished()` runs once they're through.
+    Typed at the app's `:` line, the run is a job in Activity instead, on its
+    own thread, the lines in its log: a slow lookup or encode never freezes
+    the screen, and `x` in Activity stops it after the track it's on."""
+    from backbone import tasks
+
+    if not IN_APP[0]:
+        code = out.OK
+        for _path, (ok, _line, report) in tasks.retried(paths, one, tries):
+            report()
+            code = code if ok else out.FAIL
+        if finished:
+            finished()
+        return code
+
+    def then(task) -> None:
+        if finished:
+            finished()
+        ui.show_status(f"{title}: {ui.plural(task.done, 'track')}"
+                       + (f", {task.failures} went wrong" if task.failures else "") + " (Activity has the details)")
+
+    tasks.each(title, paths, lambda path: one(path)[:2], name=os.path.basename, then=then, tries=tries)
+    out.note(f"{title} in the background: Activity shows how it's going.")
+    return out.OK
+
+
 def _lyrics_verify(ctx: Ctx) -> int:
     """Report whether a track's script and transcript still line up."""
     from backtrack.lyrics import formats as ly
@@ -1535,42 +1575,29 @@ def _lyrics_fetch(ctx: Ctx) -> int:
     """Find each track's lyrics on LRCLIB and write them into its tags: synced
     where LRCLIB has them, else plain. A track that already has lyrics is
     left alone unless --force."""
-    from backtrack.lyrics import files as lyric_files, online
-    from backtrack.music_library import get_metadata, library_entry, refresh_library_entry
+    from backtrack.lyrics import online
+    from backtrack.music_library import refresh_library_entry
 
-    paths = _targets_or_filter(ctx)
+    paths = _targets_or_filter(ctx, whole_library=True)
     if not paths:
-        return out.fail(out.USAGE, "No track given.", hint="pass a path, --album, --artist, or pipe paths in")
-    code = out.OK
-    for path in paths:
-        e = library_entry(path) or get_metadata(path)
-        body = {'path': path}
-        if not ctx.args.force and lyric_files.track_lyrics(path)[0]:
-            out.record('lyrics', {**body, 'status': 'has lyrics'}, human=f"  Already has lyrics: {path}")
-            continue
-        if not (e.get('title') and e.get('artist') and e.get('duration')):
-            out.record('lyrics', {**body, 'status': 'untagged'}, human=f"  No title, artist or length to look up: {path}")
-            continue
-        try:
-            rows = online.rows(online.find(e['title'], e['artist'], e.get('album') or '', e['duration']))
-        except OSError as exc:
-            out.record('lyrics', {**body, 'status': 'error', 'error': str(exc)},
-                       human=f"  LRCLIB couldn't be asked ({exc}): {path}")
-            code = out.FAIL
-            continue
-        if not rows:
-            out.record('lyrics', {**body, 'status': 'none'}, human=f"  None found: {path}")
-            continue
-        synced = rows[0][1] is not None
-        if ctx.dry_run():
-            out.event('plan', path=path, detail=f"{len(rows)} {'synced' if synced else 'plain'} lines")
-            continue
-        tag_id, count = lyric_files.write_rows(path, rows)
-        with quietly():
-            refresh_library_entry(ctx.library, path)
-        out.record('lyrics', {**body, 'status': 'synced' if synced else 'plain', 'tag': tag_id, 'lines': count},
-                   human=f"  {'Synced' if synced else 'Plain'}, {count} lines: {path}")
-    return code
+        return out.fail(out.USAGE, "No track given.", hint="pass a path, --library, --album, --artist, or pipe paths in")
+
+    outcomes: dict = {}
+
+    def one(path: str):
+        ok, status, line, details = online.fetch_one(path, ctx.args.force, write=not ctx.dry_run())
+        outcomes[path] = (ok, line)
+        line = f"{line}: {path}"
+        if ctx.dry_run() and status in ('synced', 'plain'):
+            detail = f"{details['lines']} {status} lines"
+            return ok, line, lambda: out.event('plan', path=path, detail=detail)
+        if status in ('synced', 'plain'):
+            with quietly():
+                refresh_library_entry(ctx.library, path)
+        return ok, line, lambda: out.record('lyrics', {'path': path, 'status': status, **details}, human=f"  {line}")
+
+    return _each_track(paths, "Fetching lyrics", one, tries=tune.LYRICS_FETCH_TRIES,
+                       finished=None if ctx.dry_run() else lambda: online.note_outcomes(outcomes))
 
 
 def _lyrics_pack(ctx: Ctx) -> int:
@@ -1615,7 +1642,7 @@ def _need_ffmpeg() -> int | None:
     """The missing-tool failure, when ffmpeg is not on PATH."""
     from backtrack.trim import engine as t
     if not t.HAS_FFMPEG:
-        return out.fail(out.NO_TOOL, "ffmpeg is required for trimming.",
+        return out.fail(out.NO_TOOL, "ffmpeg is required for this.",
                         hint="brew install ffmpeg, or set trim_ffmpeg_path")
     return None
 
@@ -1722,6 +1749,7 @@ def _trim_cut(ctx: Ctx) -> int:
 
 def _trim_list(ctx: Ctx) -> int:
     """Every backed-up original a trim can be undone from."""
+    from backbone.datetime_parse import when_forms
     from backtrack.trim import engine as t
 
     import datetime
@@ -1741,9 +1769,43 @@ def _trim_list(ctx: Ctx) -> int:
         pc.Column(style='primary', min_width=12),
         pc.Column(style='normal', flex=True),
         pc.Column(style='dynamic-dim', align='right', pin=True),
-    ], cells=lambda r: [r['id'], os.path.basename(r['path']), r['when']],
+    ], cells=lambda r: [r['id'], os.path.basename(r['path']), when_forms(r['when'])],
         pipe_key='id')
     return out.OK
+
+
+def _convert(ctx: Ctx) -> int:
+    """Make each track again in another format beside it, tags, cover and
+    lyrics carried across. One there already is never replaced."""
+    from backtrack import convert
+    from backtrack.music_library import refresh_library_entry
+
+    if (missing := _need_ffmpeg()) is not None:
+        return missing
+    if not ctx.args.to:
+        return out.fail(out.USAGE, "No format given.", hint=f"pass --to, one of: {', '.join(_CONVERT_FORMATS)}")
+    fmt = convert.available().get(ctx.args.to)
+    if fmt is None:
+        return out.fail(out.NO_TOOL, f"This ffmpeg can't make {ctx.args.to}.",
+                        hint=f"it can make: {', '.join(convert.available()) or 'none of them'}")
+    paths = _targets_or_filter(ctx)
+    if not paths:
+        return out.fail(out.USAGE, "No track given.", hint="pass a path, --album, --artist, or pipe paths in")
+
+    def one(path: str):
+        if ctx.dry_run():
+            dst = convert.target(path, fmt)
+            detail = (f"skip: {os.path.basename(dst)} is there" if os.path.exists(dst)
+                      else f"→ {os.path.basename(dst)}")
+            return True, f"{os.path.basename(path)} {detail}", lambda: out.event('plan', path=path, detail=detail)
+        ok, line = convert.convert_one(path, fmt)
+        if ok:
+            with quietly():
+                refresh_library_entry(ctx.library, convert.target(path, fmt))
+        return ok, line, lambda: out.record('convert', {'path': path, 'to': convert.target(path, fmt), 'ok': ok,
+                                                        'detail': line}, human=f"  {'Made' if ok else 'Not made'}: {line}")
+
+    return _each_track(paths, f"Converting to {fmt.label}", one)
 
 
 def _trim_restore(ctx: Ctx) -> int:
@@ -2237,7 +2299,7 @@ TREE = [
             args=[Arg('target', 'Track file', nargs='*')],
             flags=[Flag('--force', 'Replace lyrics a track already has', action='store_true')]
             + list(_FILTERS[:3]),
-            example='backtrack lyrics fetch --album "Night Blooms"'),
+            example='backtrack lyrics fetch --library ~/Music'),
         Cmd('export', 'Write lyrics out as .lrc, .srt, .vtt, Whisper .json or plain text',
             run=_lyrics_export, emits='lyrics',
             args=[Arg('target', 'Track file', nargs='*')],
@@ -2253,6 +2315,13 @@ TREE = [
             args=[Arg('target', 'Track file', nargs='*')],
             example='backtrack lyrics pack *.mp3'),
     ]),
+
+    Cmd('convert', "Make tracks again in another format beside them, tags, cover and lyrics carried across",
+        run=_convert, emits='convert',
+        args=[Arg('target', 'Track file', nargs='*')],
+        flags=[Flag('--to', 'The format to make (required)', short='-t', choices=tuple(_CONVERT_FORMATS))]
+        + list(_FILTERS[:3]),
+        example='backtrack convert --to opus-160 --album "Night Blooms"'),
 
     Cmd('trim', 'Cut tracks losslessly, and undo it', children=[
         Cmd('detect', 'Suggest cut points from the silence near each end',

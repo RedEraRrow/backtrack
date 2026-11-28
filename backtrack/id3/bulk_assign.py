@@ -154,26 +154,28 @@ def bulk_people_editor(paths: list, tag_id: str, library: list, header) -> None:
         return
 
     changed = failed = 0
-    for p, current in per_file.items():
-        deduped = _people_apply(current, edits, deletes, adds)
-        if deduped == current:
-            continue
-        frame = create_frame(tag_id, deduped) if deduped else None
-        if deduped and frame is None:
-            failed += 1                    # keep the file's credits as they are
-            continue
-        try:
-            audio = load_id3(p)
-            audio.delall(tag_id)
-            if frame is not None:
-                audio.add(frame)
-            save_id3(audio, p)
-        except Exception as exc:
-            failed += 1
-            log.warning("people edit of %s failed: %s", p, exc)
-            continue
-        changed += 1
-        refresh_library_entry(library, p)
+    with tw.undoable(f"Edited {label} \u00b7 {ui.plural(len(per_file), 'file')}"):
+        for p, current in per_file.items():
+            deduped = _people_apply(current, edits, deletes, adds)
+            if deduped == current:
+                continue
+            frame = create_frame(tag_id, deduped) if deduped else None
+            if deduped and frame is None:
+                failed += 1                    # keep the file's credits as they are
+                continue
+            try:
+                audio = load_id3(p)
+                audio.delall(tag_id)
+                if frame is not None:
+                    audio.add(frame)
+                tw.note(p)
+                save_id3(audio, p)
+            except Exception as exc:
+                failed += 1
+                log.warning("people edit of %s failed: %s", p, exc)
+                continue
+            changed += 1
+            refresh_library_entry(library, p)
 
     ui.show_status(f"Updated {label} in {ui.plural(changed, 'file')}."
                          + (f" {failed} couldn't be written." if failed else ""))
@@ -274,22 +276,24 @@ def bulk_fraction_editor(paths: list, tag_id: str, library: list, header) -> Non
         return
 
     count = errors = 0
-    for p in ui.progress_iter(ordered, "Writing tags", name=os.path.basename):
-        if p not in apply_set:
-            continue
-        try:
-            audio = load_id3(p)
-            frame = create_frame(tag_id, plan[p])
-            if frame is None:
+    with tw.undoable(f"Set {label} \u00b7 {ui.plural(len(apply_set), 'file')}"):
+        for p in ui.progress_iter(ordered, "Writing tags", name=os.path.basename):
+            if p not in apply_set:
                 continue
-            audio.delall(tag_id)
-            audio.add(frame)
-            save_id3(audio, p)
-            count += 1
-            with quietly():
-                refresh_library_entry(library, p)
-        except Exception:
-            errors += 1
+            try:
+                audio = load_id3(p)
+                frame = create_frame(tag_id, plan[p])
+                if frame is None:
+                    continue
+                audio.delall(tag_id)
+                audio.add(frame)
+                tw.note(p)
+                save_id3(audio, p)
+                count += 1
+                with quietly():
+                    refresh_library_entry(library, p)
+            except Exception:
+                errors += 1
 
     msg = f"Set {label} on {ui.plural(count, 'file')}."
     if skipped_fmt:
@@ -374,6 +378,19 @@ def assign_by_pattern(paths: list, library: list, header) -> None:
             ui.show_status(f"{what} must be a number.")
             return None
 
+    def _time_of_day(question: str, blank_ok: bool = False):
+        """A time of day as hours and minutes, with the plain field behind it
+        on ^t. Gives back "HH:MM", or None when the user backed out (with
+        `blank_ok`, an empty raw field means no time rather than a mistake)."""
+        def _raw():
+            typed = prompt.text(f"{question} (HH:MM{', blank = none' if blank_ok else ''}):",
+                                placeholder="18:30")
+            if typed is None or typed is prompt.MODE_TOGGLE:
+                return typed
+            return "" if (blank_ok and not typed.strip()) else bp.norm_time(typed)
+
+        return prompt.with_raw_fallback(lambda: prompt.time_edit(question, "18:00", parts='hm'), _raw)
+
     def _ask_spec() -> bool:
         """Ask whatever the chosen mode needs, and build the assignments.
 
@@ -403,8 +420,8 @@ def assign_by_pattern(paths: list, library: list, header) -> None:
                 ranges.append((lo, hi, str(cells[2]).strip()))
             assignments = bp.assign_ranges(ordered, ranges)
         elif mode.startswith("Every"):
-            gs = _int(prompt.text("Tracks per group:",
-                                  default=state['gs']), "Group size")
+            gs = prompt.number_field("Tracks per group:", value=_int(state['gs'], "Group size") or 1,
+                                     minimum=1, maximum=max(1, n))
             if gs is None:
                 return False
             state['gs'] = str(gs)
@@ -469,7 +486,7 @@ def assign_by_pattern(paths: list, library: list, header) -> None:
                 if not tsel:
                     return False
                 if tsel == "Same time for all":
-                    tval = bp.norm_time(prompt.text("Time:", placeholder="18:30"))
+                    tval = bp.norm_time(_time_of_day("Time of day") or "")
                     if not tval:
                         ui.show_status("Not a valid 24-hour time.")
                         return False
@@ -477,8 +494,7 @@ def assign_by_pattern(paths: list, library: list, header) -> None:
                 elif tsel == "Per range":
                     filled = []
                     for lo, hi, st, _, ev, sp in specs:
-                        raw = prompt.text(f"Time for positions {lo}-{hi} "
-                                          f"(HH:MM, blank = none):")
+                        raw = _time_of_day(f"Time for positions {lo}-{hi}", blank_ok=True)
                         if raw is None:
                             return False
                         filled.append((lo, hi, st, bp.norm_time(raw), ev, sp))
@@ -489,7 +505,7 @@ def assign_by_pattern(paths: list, library: list, header) -> None:
             start = prompt.calendar_select("Start date:")
             if not start:
                 return False
-            iv = _int(prompt.text("Days between:", default="7"), "Interval")
+            iv = prompt.number_field("Days between:", value=7, minimum=1, unit="days")
             if iv is None:
                 return False
             gsel = prompt.select("Step the date:",
@@ -500,7 +516,8 @@ def assign_by_pattern(paths: list, library: list, header) -> None:
             if gsel.startswith("Per disc"):
                 gran = 'disc'
             elif gsel.startswith("Per group"):
-                gsize = _int(prompt.text("Tracks per group:"), "Group size")
+                gsize = prompt.number_field("Tracks per group:", value=1, minimum=1,
+                                            maximum=max(1, n))
                 if gsize is None:
                     return False
                 gran = 'group'
@@ -516,13 +533,13 @@ def assign_by_pattern(paths: list, library: list, header) -> None:
             if not tmode:
                 return False
             if tmode == "Same time for all":
-                times = prompt.text("Time:", placeholder="18:30")
+                times = _time_of_day("Time of day")
                 if not times:
                     return False
             elif tmode == "Per group":
                 times = {}
                 for g in groups:
-                    t = prompt.text(f"Time for group {g}:", placeholder="18:30")
+                    t = _time_of_day(f"Time for group {g}", blank_ok=True)
                     if t:
                         times[g] = t
             assignments = bp.assign_dates(ordered, start, iv, gran, gsize, times=times)

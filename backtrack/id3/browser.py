@@ -6,12 +6,10 @@ from io import BytesIO
 from backtrack.id3.tag_formats import is_mp3, kind as tag_kind
 import os
 import re
-import sys
 import tempfile
 import pyperclip
-import subprocess
 
-from backbone import prompt
+from backbone import procs, prompt
 from backtrack.lyrics.editor import lyrics_editor
 from backtrack.lyrics.sync_doc import find_lyrics
 from backtrack.lyrics import formats as _lyrics
@@ -34,9 +32,10 @@ from backtrack.id3.tag_handler import (
     get_tag_info, get_tag_category, display_tag_id, summarize_tag_value, prompt_for_value,
     create_frame, rename_frame, rename_would_replace, people_to_text, people_from_text,
     save_id3, load_id3, create_apic_frame, pick_nearby_cover, _EXT_TO_MIME,
-    _prompt_for_image_metadata, parse_composite_tag_id,
+    _prompt_for_image_metadata, parse_composite_tag_id, tag_facts,
 )
 from backtrack.id3 import tag_registry as _reg
+from backtrack.id3 import tag_writer as tw
 from backtrack.config import setting
 from backbone.log import quietly
 from backtrack import tuning as tune
@@ -563,17 +562,12 @@ def _open_apic_preview(apic_frame: APIC) -> bool:
             tmp.write(data_to_write)
             tmp_path = tmp.name
 
-        if sys.platform == 'darwin':
-            subprocess.run(['open', tmp_path], check=True)
-        elif sys.platform == 'win32':
-            os.startfile(tmp_path)
-        elif sys.platform.startswith('linux'):
-            subprocess.run(['xdg-open', tmp_path], check=True)
-        else:
-            raise OSError(f"Unsupported OS: {sys.platform}")
-
+        why = procs.open_url(tmp_path)
+        if why:
+            ui.show_error(f"couldn't open the preview: {why}")
+            return False
         return True
-    except (OSError, subprocess.CalledProcessError) as e:
+    except OSError as e:
         ui.show_error(f"couldn't open the preview: {e}")
         return False
 
@@ -714,7 +708,9 @@ def _import_tag(file_path: str, audio, tag_id: str, category: str) -> bool:
             return False
         audio.delall(tag_id)
         audio.add(frame)
-        save_id3(audio, file_path)
+        with tw.undoable(f"Imported {tag_id} into {os.path.basename(file_path)}"):
+            tw.note(file_path)
+            save_id3(audio, file_path)
     except OSError as exc:
         ui.show_error(f"couldn't read {os.path.basename(source)}: {exc.strerror or exc}")
         return False
@@ -831,9 +827,9 @@ def _edit_apic_tag(audio_obj: ID3, tag_name: str, apic_frame: APIC,
     key = tag_name
 
     # Rows this screen spends on anything but the art: the boxed header (3 + a
-    # blank), the prompt message, the two above/below indicators, the actions and
-    # the hint bar. The art gets what's left.
-    _CHROME_ROWS = 4 + 1 + 2 + len(_APIC_ACTIONS) + 2
+    # blank), the prompt message, the actions and the hint bar. The art gets
+    # what's left.
+    _CHROME_ROWS = 4 + 1 + len(_APIC_ACTIONS) + 2
 
     def _apic_header() -> list[str]:
         """One boxed line of everything the image is, then the centred art."""
@@ -993,6 +989,21 @@ def _refresh_entry(file_path: str, library: list | None, library_metadata: dict 
         ui.show_error(f"couldn't update the library cache: {e}")
 
 
+_LYRICS_SHORTCUT = {'tags.lyrics': '__fetch_lyrics__'}
+_LYRICS_HINT = {'tags.lyrics': 'lyrics online'}
+
+
+def _fetch_lyrics(file_path: str, library: list | None, library_metadata: dict | None) -> bool:
+    """L: pick the track's lyrics from LRCLIB's candidates. Whether they changed."""
+    from backtrack.lyrics import online
+    ui.clear_screen()
+    changed = online.choose(file_path)
+    ui.clear_screen()
+    if changed:
+        _refresh_entry(file_path, library, library_metadata)
+    return changed
+
+
 def _filepath_row():
     """The read-only "File path" row heading a tag editor's list."""
     return prompt.Choice(title="File path", value="__filepath__",
@@ -1012,89 +1023,153 @@ def inspect_tag_loop(
     library_metadata: dict | None = None,
     library: list | None = None
 ) -> None:
-    """Interactive top-level loop for browsing and editing all ID3 tags on an MP3 file."""
-    # Tag editing is ID3/MP3-only. Refuse other containers up front (including an
-    # mp4/m4a that happens to carry a stray ID3 header, which would otherwise slip
-    # past the per-load check and crash downstream): one clean, early message.
+    """The tag editor, for any file with somewhere to keep tags: every tag it
+    holds, named and categorised the same way whatever kind of tag block it
+    sits in (tag_handler.tag_facts), with the actions that kind can carry out.
+
+    An ID3 file (MP3, WAV, AIFF) keeps the frame-level actions its tags need —
+    renaming a frame, the structured editors, importing lyrics — because those
+    describe things only ID3 has. Everything else reads and writes through
+    tag_formats, which knows where each field lives in an MP4 atom or a Vorbis
+    comment."""
+    from backtrack.id3 import cover_matcher as cm
+    from backtrack.id3 import tag_formats as tf
+
     kind = tag_kind(file_path)
     if kind == 'unsupported':
         ui.show_status("This file type has nowhere to keep tags.", duration=tune.STATUS_WARNING_S)
         return
     if not drop_moved([file_path]):
         return
-    if kind != 'id3':
-        _inspect_kv_loop(file_path, library_metadata, library)
-        return
+    id3 = kind == 'id3'
 
     _cached_dur, _fmt = _file_facts(file_path, library_metadata)
 
     from backtrack.config import load_config
     _cfg = load_config()
-    _has_lyrics = setting(_cfg, "show_lyrics_editor") and bool(find_lyrics(file_path))
+    # The sync editor times lines into SYLT, which only an ID3 tag holds. A
+    # FLAC's or an m4a's words are an ordinary tag row, edited as prose there.
+    _has_lyrics = id3 and setting(_cfg, "show_lyrics_editor") and bool(find_lyrics(file_path))
     _has_trim = _trim.HAS_FFMPEG and is_mp3(file_path)        # a frame-exact MPEG cut
 
-    def _save(audio_obj):
-        """Persist tags and refresh the in-memory library cache entry for this file."""
-        save_id3(audio_obj, file_path)      # explicit path: works for a fresh ID3 too
+    def _commit(save, what: str = "Tag edit") -> bool:
+        """Persist the tags `save` closes over and refresh this file's library
+        entry, keeping what the file held so the edit can be taken back from
+        Activity. `what` names it there. False when it couldn't be written."""
+        try:
+            with tw.undoable(f"{what} in {os.path.basename(file_path)}"):
+                tw.note(file_path)          # read from disk: the save hasn't landed yet
+                save()
+        except (ValueError, OSError, mutagen.MutagenError) as e:
+            ui.show_error(f"not saved: {e}")
+            return False
         _refresh_entry(file_path, library, library_metadata)
+        return True
 
-    def _main_header() -> list[str]:
-        """Build the boxed title/artist/format/duration/size header for the tag list screen."""
-        # Prefer real tags over the (possibly cryptic) filename. Read live from
-        # the loaded ID3 object, falling back to the cached library metadata,
-        # and only to the filename when there is no title at all.
+    def _store(tags, save, key: str, values: list[str] | None, done: str) -> None:
+        """Set a raw key to `values`, or delete it when they come to nothing."""
+        if values is None:
+            return
+        values = [v for v in values if v.strip()]
+        try:
+            tf.kv_set(tags, key, values) if values else tf.kv_delete(tags, key)
+        except (ValueError, OSError, mutagen.MutagenError) as e:
+            ui.show_error(f"not saved: {e}")
+            return
+        if _commit(save, f"{'Set' if values else 'Deleted'} {key}"):
+            ui.show_status(done)
+
+    # Categories whose own editor beats a plain line: a calendar for a date,
+    # the fraction editor for a number pair, the text box for prose. Plain text
+    # is left out on purpose — the line and list editors below already suit it,
+    # and a Vorbis field's several values survive them.
+    _OWN_EDITOR = ('timestamp', 'date', 'date/time', 'year', 'time', 'duration', 'multiline text')
+
+    def _edit_values(key: str, values: list[str]) -> list[str] | None:
+        """New values for a raw key. One the registry knows is edited the way
+        its ID3 frame would be, so a FLAC's release date gets the same calendar
+        an MP3's does; anything else is one line, several in a list, or prose
+        in the text box."""
+        _id, _label, category, frame = tag_facts(kind, key)
+        if category == 'number':
+            # A count on its own (a Vorbis TRACKTOTAL, or a number whose total
+            # is a key of its own): a spinner, not the fraction editor.
+            first = values[0].strip() if values else ''
+            n = prompt.number_field(f"{key}:", value=int(first) if first.isdigit() else 0)
+            return None if n is None else [str(n)]
+        # An MP4 pair atom holds the number and its total together, so the
+        # fraction editor suits it; nowhere else does.
+        own = _OWN_EDITOR + (('fraction',) if kind == 'mp4' else ())
+        if frame and category in own:
+            new = prompt_for_value(frame, current_value="; ".join(values), file_path=file_path)
+            if new is None:
+                return None
+            return [str(v) for v in new] if isinstance(new, list) else [str(new)]
+        if any("\n" in v for v in values) or key.upper() in ('LYRICS', 'UNSYNCEDLYRICS', '\xa9LYR'):
+            text = prompt.multiline(f"{key}:", "\n".join(values))
+            return None if text is None else [text.rstrip("\n")]
+        if len(values) > 1:
+            rows = prompt.list_edit(f"{key}:", list(values), ("VALUE",))
+            return None if rows is None else [str(r) for r in rows]
+        new = prompt.text(f"{key}:", default=values[0] if values else "")
+        return None if new is None else [new]
+
+    def _main_header(tags) -> list[str]:
+        """The boxed title/artist/format/duration/size header, read live from
+        whatever tags the file has, falling back to the cached library entry
+        and only then to the filename."""
         meta = library_metadata or {}
         _PLACEHOLDERS = {"", "Unknown Artist", "Unknown Album", "Unknown Genre", "Unknown Year"}
 
-        def _from_tags(frame: str, meta_key: str) -> str:
-            """Read a live tag value, falling back to cached library metadata (placeholders excluded)."""
+        def _of(field: str, meta_key: str) -> str:
             with quietly():
-                fr = audio.get(frame)
-                val = first_text(fr)
-                if val:
-                    return val
+                vals = [v for v in tf.texts(tags, field) if v.strip()]
+                if vals:
+                    return vals[0]
             val = str(meta.get(meta_key, "")).strip()
             return "" if val in _PLACEHOLDERS else val
 
-        title = _from_tags("TIT2", "title")
-        artist = _from_tags("TPE1", "artist") or _from_tags("TPE2", "album_artist")
+        title = _of('title', "title")
+        artist = _of('artist', "artist") or _of('album_artist', "album_artist")
         return _file_header(file_path, title, artist, _cached_dur, _fmt)
 
     while True:
         try:
-            audio = load_id3(file_path)   # untagged: a fresh tag (WAV/AIFF: in their ID3 chunk)
+            tags, save = tf.open_tags(file_path)
         except (OSError, ValueError, mutagen.MutagenError) as e:
             ui.show_error(f"couldn't open the file: {e}")
             break
-        tags = sorted(audio.keys())
+        # One row per tag the file actually holds. An ID3 frame summarises
+        # itself (stars, "N people", an image's size); a raw key is its values.
+        items: dict = ({k: None for k in sorted(tags.keys())} if id3
+                       else dict(tf.kv_items(tags)))
 
-        def _tag_cells(tag_id: str) -> list:
-            """Build the [id+name, category, value] row cells for one tag in the list."""
-            # Column 1 = TAG (bright) + friendly name (dim) as two segments.
-            info = get_tag_info(tag_id)
-            friendly = f" ({info.name[0]})" if info else ""
-            category = get_tag_category(tag_id)
-            val = summarize_tag_value(tag_id, audio[tag_id], display=True)
-            return [[(display_tag_id(tag_id), 'primary'), (friendly, 'dynamic-dim')], category, val]
+        def _cells(key: str, values) -> list:
+            shown, label, category, _frame = tag_facts(kind, key)
+            value = (summarize_tag_value(key, tags[key], display=True) if values is None
+                     else "; ".join(ui.one_line(v, "\\") for v in values))
+            return [[(shown, 'primary'), (f" ({label})" if label else "", 'dynamic-dim')], category, value]
 
-        # Read-only filesystem path row: "File path" white (bold when active),
-        # "(filesystem)" dimmed, both in column 1.
-        non_id3_rows = [_filepath_row()]
+        # Rows that aren't tags: this one track's path, its lyrics, and — where
+        # the pictures aren't keys of their own — its cover.
+        extra = [_filepath_row()]
+        if not id3:
+            extra.append(prompt.Choice(
+                title="Cover art", value="__cover__",
+                cells=[[("Cover art", 'primary'), (" (picture)", 'dynamic-dim')], "image",
+                       "embedded" if tw.has_cover(file_path) else ui.stand_in("none")]))
         if _has_lyrics:
-            # Same shape as the file-path row: a non-ID3 thing that lives with
-            # this one track, not a tag: lyrics/transcript sync has its own
-            # editor (lyrics_editor), reached here rather than as a separate
-            # top-level track action.
-            non_id3_rows.append(prompt.Choice(
+            # Lyrics/transcript sync has its own editor (lyrics_editor), reached
+            # here rather than as a separate top-level track action.
+            extra.append(prompt.Choice(
                 title="Lyrics", value="__lyrics__",
-                cells=[[("Lyrics", 'primary'), (" (sync editor)", 'dynamic-dim')], "", ""],
-            ))
-        tag_choices = non_id3_rows + [prompt.separator()] + [
-            prompt.Choice(title=t, value=t, cells=_tag_cells(t)) for t in tags
+                cells=[[("Lyrics", 'primary'), (" (sync editor)", 'dynamic-dim')], "", ""]))
+        tag_choices = extra + [prompt.separator()] + [
+            prompt.Choice(title=k, value=k, cells=_cells(k, v)) for k, v in items.items()
         ]
-        has_id3 = tag_kind(file_path) == 'id3'
-        _shortcuts = {'tags.add': 'Add Tag'} if has_id3 else {}
-        _extra_hints = {'tags.add': 'add tag'} if has_id3 else {}
+
+        _shortcuts = {'tags.add': 'Add Tag', **_LYRICS_SHORTCUT}
+        _extra_hints = {'tags.add': 'add tag', **_LYRICS_HINT}
         if _has_trim:
             # A keyboard shortcut rather than a row: "Trim" as a row here would
             # read like a tag, not an action, so the footer hint spells it out.
@@ -1104,9 +1179,9 @@ def inspect_tag_loop(
         choice = prompt.select(
             "Select tag to manage:",
             choices=tag_choices,
-            header=_main_header,
-            shortcuts=_shortcuts or None,
-            extra_hints=_extra_hints or None,
+            header=lambda: _main_header(tags),
+            shortcuts=_shortcuts,
+            extra_hints=_extra_hints,
             columns=_TAG_COLUMNS,
         )
 
@@ -1116,12 +1191,17 @@ def inspect_tag_loop(
             ui.clear_screen()
             continue
 
+        if choice == "__fetch_lyrics__":
+            if _fetch_lyrics(file_path, library, library_metadata):
+                _has_lyrics = id3 and setting(_cfg, "show_lyrics_editor") and bool(find_lyrics(file_path))
+            continue
+
         if choice == "__trim__":
             ui.clear_screen()
             trim_editor(file_path, library)
             ui.clear_screen()
             # A commit changes the file's duration: refresh the cached value
-            # this screen's header reads, same as `_save` does after a tag write.
+            # this screen's header reads, same as a tag write does.
             if library is not None:
                 with quietly():
                     fresh = refresh_library_entry(library, file_path)
@@ -1134,8 +1214,36 @@ def inspect_tag_loop(
             _show_filepath(file_path)
             continue
 
+        if choice == "__cover__":
+            act = prompt.select("Cover art:", choices=["Replace", "Remove"])
+            if act == "Replace":
+                picked = pick_nearby_cover(file_path)
+                read = cm.read_image(picked) if isinstance(picked, str) else None
+                res = tw.write_cover(file_path, read[0], read[1], overwrite=True) if read else None
+                if res is not None and res.changed:
+                    ui.show_status("Cover replaced.")
+                elif res is not None:
+                    ui.show_error("MP4 covers must be JPEG or PNG" if res.skipped_format
+                                  else f"not saved: {res.error}")
+            elif act == "Remove" and prompt.confirm("Remove the cover?"):
+                res = tw.remove_cover(file_path)
+                if res.error:
+                    ui.show_error(f"not saved: {res.error}")
+                else:
+                    ui.show_status("Cover removed.")
+            if act:
+                _refresh_entry(file_path, library, library_metadata)
+            continue
+
         if choice == "Add Tag":
-            tag_id = tag_id_input("Tag ID:", audio)
+            if not id3:
+                key = tag_key_input("Tag key:", kind) or ""
+                if key in items or (kind == 'vorbis' and key.upper() in items):
+                    ui.show_status(f"{key} is already set: edit it instead.")
+                elif key:
+                    _store(tags, save, key, _edit_values(key, []), f"Added {key}.")
+                continue
+            tag_id = tag_id_input("Tag ID:", tags)
             if not tag_id:
                 continue
 
@@ -1145,11 +1253,11 @@ def inspect_tag_loop(
 
             if base_id in ('SYLT', 'USLT'):
                 # Lyrics come from a file (the lyric editor times them afterwards).
-                if _import_tag(file_path, audio, tag_id, get_tag_category(base_id)):
+                if _import_tag(file_path, tags, tag_id, get_tag_category(base_id)):
                     _refresh_entry(file_path, library, library_metadata)
                 continue
             if info:
-                value = prompt_for_value(base_id, current_value=_prompt_sort_order(base_id, audio),
+                value = prompt_for_value(base_id, current_value=_prompt_sort_order(base_id, tags),
                                          file_path=file_path)
             else:
                 value = prompt.text(f"Value for {tag_id}:")
@@ -1157,9 +1265,9 @@ def inspect_tag_loop(
             if value is not None:
                 new_frame = create_frame(tag_id, value)
                 if new_frame:
-                    audio.add(new_frame)
-                    _save(audio)
-                    ui.show_status(f"Added {tag_id}.")
+                    tags.add(new_frame)
+                    if _commit(save, f"Added {tag_id}"):
+                        ui.show_status(f"Added {tag_id}.")
                 else:
                     ui.show_error(f"couldn't create {tag_id}")
             continue
@@ -1168,15 +1276,18 @@ def inspect_tag_loop(
             break
 
         while True:
-            audio = load_id3(file_path)
-            if choice not in audio:
+            try:
+                tags, save = tf.open_tags(file_path)
+            except (OSError, ValueError, mutagen.MutagenError) as e:
+                ui.show_error(f"couldn't open the file: {e}")
                 break
-
-            raw_val = audio[choice]
-            category = get_tag_category(choice)
-
-            info = get_tag_info(choice) if choice else None
-            tag_title = f"{display_tag_id(choice or '')} ({info.name[0] if info else choice or 'Unknown'})"
+            held = ({k: None for k in tags.keys()} if id3 else dict(tf.kv_items(tags)))
+            if choice not in held:
+                break
+            values = held[choice]
+            raw_val = tags[choice] if id3 else None
+            shown, label, category, _frame = tag_facts(kind, choice)
+            tag_title = f"{shown} ({label})" if label else shown
 
             def _tag_header() -> list[str]:
                 """The single-tag screen's header, over the actions' box: the
@@ -1194,25 +1305,28 @@ def inspect_tag_loop(
                 return prompt.box_lines(lines, cols + 4, len(lines) + 2, tag_title)
 
             actions = ["Copy", "Paste", "Edit", "Rename", "Delete"]
-            if _tag_formats(choice, category):
-                actions[:0] = ["Import…", "Export…"]
-            if category == 'image':
-                actions.remove("Edit")
-                actions.insert(0, "Manage")
-            if choice.startswith('SYLT'):
-                actions.remove("Edit")
+            if id3:
+                # Reading a tag out to a file, and back in from one, is written
+                # per frame kind; the other formats keep the plain actions.
+                if _tag_formats(choice, category):
+                    actions[:0] = ["Import…", "Export…"]
+                if category == 'image':
+                    actions.remove("Edit")
+                    actions.insert(0, "Manage")
+                if choice.startswith('SYLT'):
+                    actions.remove("Edit")
 
             action = prompt.select("Action:", choices=actions,
-                                   header=(_tag_header if category in ('image', 'people')
-                                           else prompt.PanelTitle(tag_title)))
+                                   header=(_tag_header if id3 and category in ('image', 'people')
+                                           else prompt.PanelTitle(shown, label)))
 
             if action == "Manage" and category == 'image':
-                if _edit_apic_tag(audio, choice, raw_val, file_path):
-                    _save(audio)
+                if _edit_apic_tag(tags, choice, raw_val, file_path):
+                    _commit(save, "Cover art")
                 break
 
             elif action == "Import…":
-                if _import_tag(file_path, audio, choice, category):
+                if _import_tag(file_path, tags, choice, category):
                     _refresh_entry(file_path, library, library_metadata)
                 break
 
@@ -1220,7 +1334,9 @@ def inspect_tag_loop(
                 _export_tag(file_path, choice, raw_val, category)
 
             elif action == "Copy":
-                if category == 'people':
+                if not id3:
+                    text = "\n".join(values)
+                elif category == 'people':
                     text = people_to_text(getattr(raw_val, 'people', []))
                 else:
                     text = summarize_tag_value(choice, raw_val)
@@ -1230,174 +1346,77 @@ def inspect_tag_loop(
             elif action == "Paste":
                 clipboard = pyperclip.paste()
                 if clipboard and prompt.confirm(f"Replace {choice}?"):
+                    if not id3:
+                        _store(tags, save, choice, [clipboard], "Updated.")
+                        break
                     # Credits were copied as "role: name" lines: read them back.
                     value = people_from_text(clipboard) if category == 'people' else clipboard
                     new_frame = create_frame(choice, value)
                     if new_frame:                 # only then drop the old one
-                        audio.delall(choice)
-                        audio.add(new_frame)
-                        _save(audio)
-                        ui.show_status("Updated.")
+                        tags.delall(choice)
+                        tags.add(new_frame)
+                        if _commit(save, f"Set {choice}"):
+                            ui.show_status("Updated.")
                     else:
                         ui.show_error("that value doesn't fit this tag")
 
             elif action == "Rename":
-                new_id = tag_id_input("New tag ID:", audio, like=choice)
+                if not id3:
+                    new_key = tag_key_input("New tag key:", kind) or ""
+                    if new_key in held or (kind == 'vorbis' and new_key.upper() in held):
+                        ui.show_status(f"{new_key} is already set on this file: "
+                                       "delete or edit it instead.")
+                    elif new_key and new_key != choice:
+                        try:
+                            tf.kv_set(tags, new_key, values)
+                            tf.kv_delete(tags, choice)
+                        except (ValueError, OSError, mutagen.MutagenError) as e:
+                            ui.show_error(f"not saved: {e}")
+                            break
+                        if _commit(save, f"Renamed {choice} to {new_key}"):
+                            ui.show_status(f"Renamed to {new_key}.")
+                    break
+                new_id = tag_id_input("New tag ID:", tags, like=choice)
                 if new_id and new_id != choice:
-                    old_frame = audio.pop(choice)
-                    if rename_frame(audio, old_frame, new_id):
-                        _save(audio)
-                        ui.show_status(f"Renamed to {new_id}.")
+                    old_frame = tags.pop(choice)
+                    if rename_frame(tags, old_frame, new_id):
+                        if _commit(save, f"Renamed {choice} to {new_id}"):
+                            ui.show_status(f"Renamed to {new_id}.")
                     else:
-                        audio.add(old_frame)
+                        tags.add(old_frame)
                         ui.show_status(
                             f"{new_id} is already set on this file: delete or edit it instead."
-                            if rename_would_replace(audio, new_id) else "Rename failed.")
+                            if rename_would_replace(tags, new_id) else "Rename failed.")
                     break
 
             elif action == "Edit":
-                current_frame = audio.get(choice)
-                new_value = prompt_for_value(choice, current_value=current_frame,
+                if not id3:
+                    _store(tags, save, choice, _edit_values(choice, values), "Updated.")
+                    break
+                new_value = prompt_for_value(choice, current_value=tags.get(choice),
                                              file_path=file_path)
                 if new_value is not None:
                     new_frame = create_frame(choice, new_value)
                     if new_frame:
-                        audio.add(new_frame)
-                        _save(audio)
-                        ui.show_status("Updated.")
+                        tags.add(new_frame)
+                        if _commit(save, f"Set {choice}"):
+                            ui.show_status("Updated.")
                     else:
                         ui.show_error("that value doesn't fit this tag")
                     break
 
             elif action == "Delete":
                 if prompt.confirm(f"Delete {choice}?"):
+                    if not id3:
+                        _store(tags, save, choice, [], f"Deleted {choice}.")
+                        break
                     try:
-                        audio.pop(choice)
-                        _save(audio)
-                        ui.show_status(f"Deleted {choice}.")
+                        tags.pop(choice)
+                        if _commit(save, f"Deleted {choice}"):
+                            ui.show_status(f"Deleted {choice}.")
                     except KeyError:
                         ui.show_error(f"couldn't delete {choice}")
                     break
 
             elif not action:
                 break
-
-
-def _inspect_kv_loop(file_path: str, library_metadata: dict | None, library: list | None) -> None:
-    """The tag editor for an m4a/mp4 (MP4 atoms) or FLAC/Ogg/Opus (Vorbis
-    comments): every tag as a key and its values, plus the cover. Built from the
-    ID3 editor's pieces; the ID3-only actions (lyric sync, trim, frame editors)
-    aren't offered."""
-    from backtrack.id3 import cover_matcher as cm
-    from backtrack.id3 import tag_formats as tf
-    from backtrack.id3 import tag_writer as tw
-
-    kind = tf.kind(file_path)
-    duration, fmt = _file_facts(file_path, library_metadata)
-
-    def _edit_values(key: str, values: list[str]) -> list[str] | None:
-        """New values for a key: one line, several in a list, prose (lyrics) in the text box."""
-        if any("\n" in v for v in values) or key.upper() in ('LYRICS', 'UNSYNCEDLYRICS', '\xa9LYR'):
-            text = prompt.multiline(f"{key}:", "\n".join(values))
-            return None if text is None else [text.rstrip("\n")]
-        if len(values) > 1:
-            rows = prompt.list_edit(f"{key}:", list(values), ("VALUE",))
-            return None if rows is None else [str(r) for r in rows]
-        new = prompt.text(f"{key}:", default=values[0] if values else "")
-        return None if new is None else [new]
-
-    def _store(key: str, values: list[str] | None, done: str) -> None:
-        if values is None:
-            return
-        values = [v for v in values if v.strip()]
-        try:
-            tags, save = tf.open_tags(file_path)
-            tf.kv_set(tags, key, values) if values else tf.kv_delete(tags, key)
-            save()
-        except (ValueError, OSError, mutagen.MutagenError) as e:
-            ui.show_error(f"not saved: {e}")
-            return
-        _refresh_entry(file_path, library, library_metadata)
-        ui.show_status(done)
-
-    while True:
-        try:
-            tags, save = tf.open_tags(file_path)
-        except (OSError, ValueError, mutagen.MutagenError) as e:
-            ui.show_error(f"couldn't open the file: {e}")
-            return
-        items = dict(tf.kv_items(tags))
-        title = (tf.texts(tags, 'title') or [''])[0]
-        artist = (tf.texts(tags, 'artist') or tf.texts(tags, 'album_artist') or [''])[0]
-        rows = [_filepath_row(),
-                prompt.Choice(title="Cover art", value="__cover__",
-                              cells=[[("Cover art", 'primary'), (" (picture)", 'dynamic-dim')], "",
-                                     "embedded" if tw.has_cover(file_path) else ui.stand_in("none")]),
-                prompt.separator()]
-        for key, values in items.items():
-            label = tf.label_for(kind, key)
-            summary = "; ".join(ui.one_line(v, "\\") for v in values)
-            rows.append(prompt.Choice(title=key, value=key, cells=[
-                [(key, 'primary'), (f" ({label})" if label else "", 'dynamic-dim')], "", summary]))
-
-        choice = prompt.select("Select tag to manage:", choices=rows,
-                               header=lambda: _file_header(file_path, title, artist, duration, fmt),
-                               shortcuts={'tags.add': 'Add Tag'}, extra_hints={'tags.add': 'add tag'},
-                               columns=_TAG_COLUMNS)
-        if not choice:
-            return
-        if choice == "__filepath__":
-            _show_filepath(file_path)
-        elif choice == "__cover__":
-            act = prompt.select("Cover art:", choices=["Replace", "Remove"])
-            if act == "Replace":
-                picked = pick_nearby_cover(file_path)
-                read = cm.read_image(picked) if isinstance(picked, str) else None
-                res = tw.write_cover(file_path, read[0], read[1], overwrite=True) if read else None
-                if res is not None and res.changed:
-                    ui.show_status("Cover replaced.")
-                elif res is not None:
-                    ui.show_error("MP4 covers must be JPEG or PNG" if res.skipped_format else f"not saved: {res.error}")
-            elif act == "Remove" and prompt.confirm("Remove the cover?"):
-                res = tw.remove_cover(file_path)
-                if res.error:
-                    ui.show_error(f"not saved: {res.error}")
-                else:
-                    ui.show_status("Cover removed.")
-            if act:
-                _refresh_entry(file_path, library, library_metadata)
-        elif choice == "Add Tag":
-            key = tag_key_input("Tag key:", kind) or ""
-            if key in items:
-                ui.show_status(f"{key} is already set: edit it instead.")
-            elif key:
-                _store(key, _edit_values(key, []), f"Added {key}.")
-        else:
-            values = items[choice]
-            act = prompt.select("", choices=["Copy", "Paste", "Edit", "Rename", "Delete"],
-                                header=prompt.PanelTitle(choice, tf.label_for(kind, choice)))
-            if act == "Copy":
-                pyperclip.copy("\n".join(values))
-                ui.show_status("Copied to clipboard.")
-            elif act == "Paste":
-                clip = pyperclip.paste()
-                if clip and prompt.confirm(f"Replace {choice}?"):
-                    _store(choice, [clip], "Updated.")
-            elif act == "Edit":
-                _store(choice, _edit_values(choice, values), "Updated.")
-            elif act == "Rename":
-                new_key = tag_key_input("New tag key:", kind) or ""
-                if new_key in items or (kind == 'vorbis' and new_key.upper() in items):
-                    ui.show_status(f"{new_key} is already set on this file: delete or edit it instead.")
-                elif new_key and new_key != choice:
-                    try:
-                        tf.kv_set(tags, new_key, values)
-                        tf.kv_delete(tags, choice)
-                        save()
-                    except (ValueError, OSError, mutagen.MutagenError) as e:
-                        ui.show_error(f"not saved: {e}")
-                        continue
-                    _refresh_entry(file_path, library, library_metadata)
-                    ui.show_status(f"Renamed to {new_key}.")
-            elif act == "Delete" and prompt.confirm(f"Delete {choice}?"):
-                _store(choice, [], f"Deleted {choice}.")

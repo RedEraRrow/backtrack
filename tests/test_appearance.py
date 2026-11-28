@@ -88,8 +88,10 @@ class OldSettingsTest(unittest.TestCase):
 class PlayerDetailsTest(unittest.TestCase):
     def test_m_is_remembered(self):
         from backtrack.playback import player_ui
-        before = config.load_config().get('player_show_metadata', True)
-        try:
+        # A config of its own, and the player's state put back after: not the
+        # user's settings, read into the player for the tests after this one.
+        path = Path(tempfile.mkdtemp()) / "config.json"
+        with patch.object(config, 'CONFIG_FILE', path), patch.dict(player_ui._ui_state):
             config.update_config({'player_show_metadata': True})
             player_ui.refresh_player_settings()
             self.assertTrue(player_ui._ui_state['show_metadata'])      # on by default
@@ -98,8 +100,6 @@ class PlayerDetailsTest(unittest.TestCase):
             player_ui._ui_state['show_metadata'] = True                # a later play reloads it
             player_ui.refresh_player_settings()
             self.assertFalse(player_ui._ui_state['show_metadata'])
-        finally:
-            config.update_config({'player_show_metadata': before})
 
 
 if __name__ == "__main__":

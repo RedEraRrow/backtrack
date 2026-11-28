@@ -21,7 +21,7 @@ from backtrack.history import log_listening_history
 from backtrack import books, theme
 from backtrack.id3.tag_formats import kind as tag_kind, load_id3, open_tags, parse_gain, texts
 from backtrack.music_library import (chapter_at, drop_moved, get_song_duration,
-                                    is_audiobook, library_entry, quality_text, track_title, first_text)
+                                    is_audiobook, library_entry, track_title, first_text)
 from backbone.files import write_text_atomic
 from backbone.log import log, quietly
 
@@ -439,7 +439,7 @@ class PlaybackSession:
             ui.show_status(f"Resumed at {ui.format_time(int(at))}", tune.TOAST_MEDIUM_S)
         return at
 
-    def _begin(self, path: str) -> int:
+    def _begin(self, path: str, start_at: float = 0.0) -> int:
         """The session's side of a new track, whoever started it (_load, or
         mpv moving on by itself, _adopt): the last one logged and its book spot
         kept, then this one's tags, length, chapters and speed. Returns the
@@ -464,6 +464,11 @@ class PlaybackSession:
         self._history_logged = False
         self.generation += 1
         self.track_start = time.time()
+        # Where we are belongs to the track loaded: the clock starts at
+        # `start_at` and mpv's last reading goes, so a moment from the track
+        # before can never be read — or saved for Resume — as this one's.
+        self._clock[:] = [start_at, time.monotonic(), None]
+        self._seen.pop('time-pos', None)
         return self.generation
 
     def _track_options(self, path: str, start_at: float = 0.0) -> str:
@@ -513,25 +518,30 @@ class PlaybackSession:
         with no volume of its own."""
         return self.is_active() and self.taken_over and self._device_volume() is None
 
-    def output_note(self) -> str:
-        """What reaches the output, for the Info panel's Output line, laid out
-        like the file's Quality line (quality_text) after its codec: always
-        PCM, as mpv decodes everything first; then "→ Bluetooth" when the
+    def output_note(self):
+        """What reaches the output, for the Info panel's Output line, in the
+        widths it comes in (ui.Forms): its rate and sample format, the format
+        going first; its channels only when not stereo; "→ Bluetooth" when the
         output is (macOS re-encodes it there, and doesn't say in what). ''
         before mpv has opened the output."""
+        from backbone import ui
         out = (self._mpv('audio-out-params') or {}) if self.is_active() else {}
         if not out:
-            return ""
-        depth = _SAMPLE_FORMATS.get(str(out.get('format')).rstrip('p'), "")
-        note = " · ".join(["PCM", quality_text(out.get('samplerate') or 0, depth, out.get('channel-count') or 0)])
-        return note + (" → Bluetooth" if coreaudio.is_bluetooth(coreaudio.output(self._output_uid())) else "")
+            return ui.Forms("")
+        ch = out.get('channel-count') or 0
+        rate = " · ".join(x for x in (f"{(out.get('samplerate') or 0) / 1000:g} kHz" if out.get('samplerate') else "",
+                                      {1: "mono", 2: ""}.get(ch, f"{ch} ch" if ch else "")) if x)
+        full = " · ".join(x for x in (rate, _SAMPLE_FORMATS.get(str(out.get('format')).rstrip('p'), "")) if x)
+        if not coreaudio.is_bluetooth(coreaudio.output(self._output_uid())):
+            return ui.Forms(full, rate)
+        return ui.Forms(f"{full} → Bluetooth", f"{rate} → Bluetooth", f"{rate} → BT", rate)
 
     def _load(self, path: str, start_at: float = 0.0) -> bool:
         """Load and begin playing a single track `start_at` seconds in, logging
         the previous one first, and line up the one after it (_line_up)."""
         with self._lock:
             mp = self._ensure_player()
-            gen = self._begin(path)
+            gen = self._begin(path, start_at)
             need_length = not self.duration
             mp.volume = self._volume
             mp.pause = False
@@ -815,7 +825,12 @@ class PlaybackSession:
             return 0.0
         at = self._mpv('time-pos')
         if at is None:
-            return 0.0
+            # mpv reports no position the moment the file unloads: the track
+            # ended, it failed, or mpv itself went away. Where it got to is
+            # the last place mpv reported — where it was loaded to start,
+            # until it reports one — and not 0, which would send Resume and
+            # the book's spot back to the beginning of the track.
+            return self._clock[2] if self._clock[2] is not None else self._clock[0]
         now, clock = time.monotonic(), self._clock         # [base seconds, when, last reading]
         rate = self.rate or 1.0
         if self._mpv('core-idle') or clock[2] is None:

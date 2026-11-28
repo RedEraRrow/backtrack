@@ -3,14 +3,13 @@ from __future__ import annotations
 import os
 import re
 import mutagen
-from backtrack.id3.tag_formats import kind as tag_kind, load_id3
+from backtrack.id3.tag_formats import (field_of_frame, has_home, kind as tag_kind, open_tags, texts)
 from backbone import prompt
 from backtrack.id3 import bulk_ops as bo
 from backtrack.id3 import tag_registry as _reg
 from backbone import ui
 from backtrack.id3.bulk_common import _SKIP, _SORT_SRC, _sort_value, _walk
 from backtrack.config import setting
-from backtrack.music_library import first_text
 
 
 _SORT_VALUE_COLUMNS = [
@@ -247,7 +246,9 @@ def _review_sort_people(plan: _SortPlan, header, note: str = "") -> set | None:
 
 def apply_sort_orders(paths: list, library: list, header) -> None:
     """Generate smart sort-order tags (TSOP/TSO2/TSOC/TSOA) from each file's
-    existing artist/album-artist/composer/album, via the sort-order engine in browser. MP3/ID3 only.
+    existing artist/album-artist/composer/album, via the sort-order engine in
+    browser. Every format that has a home for a sort tag (tag_formats.TAG_HOMES
+    gives all four an MP4 atom and a Vorbis key), not MP3 alone.
 
     Runs as a sequence of screens you can walk backwards through: back on the
     first one leaves, and back on any other returns to the one before it with
@@ -256,9 +257,9 @@ def apply_sort_orders(paths: list, library: list, header) -> None:
     (_review_sort_people). No title sort: a title sorts on itself, so TSOT is
     never generated. Nor is a sort tag whose value would equal its source.
     """
-    mp3s = [p for p in paths if tag_kind(p) == 'id3']
-    skipped_fmt = len(paths) - len(mp3s)
-    note = f" · {skipped_fmt} non-ID3 skipped" if skipped_fmt else ""
+    taggable = [p for p in paths if tag_kind(p) != 'unsupported']
+    skipped_fmt = len(paths) - len(taggable)
+    note = f" · {skipped_fmt} with nowhere to keep tags" if skipped_fmt else ""
 
     from backtrack.config import load_config
     from backtrack.id3 import browser as nb
@@ -277,20 +278,20 @@ def apply_sort_orders(paths: list, library: list, header) -> None:
     def _scan(overwrite: bool) -> dict:
         """Read the selection into (sort_tag, raw) → paths."""
         entries: dict = {}
-        for p in ui.progress_iter(mp3s, "Reading tags", name=os.path.basename):
+        for p in ui.progress_iter(taggable, "Reading tags", name=os.path.basename):
+            k = tag_kind(p)
             try:
-                audio = load_id3(p)
+                tags, _save = open_tags(p)
             except (OSError, ValueError, mutagen.MutagenError):  # type: ignore[reportPrivateImportUsage]
                 continue
-            for field, src, sort_tag in _SORT_SRC:
-                if field not in chosen:
-                    continue
-                fr = audio.get(src)
-                # A source frame can hold several values (TCOM takes one
-                # composer each) while the sort frame is single, so they join on
-                # the delimiter and the engine reads them straight back as a list.
-                vals = [str(t).strip() for t in fr.text if str(t).strip()] if (
-                    fr and getattr(fr, 'text', None)) else []
+            for field, _src, sort_tag in _SORT_SRC:
+                sort_field = field_of_frame(sort_tag)
+                if field not in chosen or not has_home(k, field) or not has_home(k, sort_field):
+                    continue                  # nowhere here for the source or the sort tag
+                # A source field can hold several values (one composer each)
+                # while the sort tag is single, so they join on the delimiter
+                # and the engine reads them straight back as a list.
+                vals = [v.strip() for v in texts(tags, field) if v.strip()]
                 raw = delim.join(vals)
                 if not raw:
                     continue
@@ -301,8 +302,7 @@ def apply_sort_orders(paths: list, library: list, header) -> None:
                 if not _sort_value(sort_tag, raw) and not (
                         sort_tag in nb._NAME_SORT_TAGS and len(nb.split_options(raw)) > 1):
                     continue
-                ex = audio.get(sort_tag)
-                if not overwrite and first_text(ex):
+                if not overwrite and any(v.strip() for v in texts(tags, sort_field)):
                     continue
                 entries.setdefault((sort_tag, raw), []).append(p)
         return entries
@@ -400,4 +400,4 @@ def apply_sort_orders(paths: list, library: list, header) -> None:
     applied = bo.apply_frame_writes(per_path, library)
     applied.skipped = skipped_fmt
     ui.show_status(bo.summarise(applied, "Wrote sort orders for",
-                                      skipped_note="non-ID3 skipped"))
+                                      skipped_note="with nowhere to keep tags"))

@@ -11,7 +11,7 @@ from mutagen.id3._frames import Frame  # type: ignore[reportPrivateImportUsage]
 
 from backtrack.id3.tag_registry import (TAG_REGISTRY, parse_composite_tag_id, get_tag_info, get_tag_category,
                                         get_preferred_tag_name)
-from backtrack.id3.tag_formats import load_id3, save_id3  # noqa: F401 (re-exported)
+from backtrack.id3.tag_formats import load_id3, picture_mime, save_id3  # noqa: F401 (re-exported)
 from backtrack.id3.languages import CODES, LANGUAGES
 from backtrack.music_library import refresh_library_entry, format_value_list
 
@@ -21,7 +21,6 @@ import os
 import re
 import time
 from backbone import keys, prompt, ui
-from backbone.prompt import chrome as prompt_chrome
 from backtrack.config import setting
 from backbone.log import quietly
 
@@ -37,6 +36,7 @@ _EXT_TO_MIME: dict[str, str] = {
 keys.define("tags", "Tag editor", [
     ("add", ("a",), "add a tag, or a person"),
     ("trim", ("t",), "trim the audio"),
+    ("lyrics", ("L",), "find this track's lyrics online"),
     ("details", ("d",), "the row's details: description, cover, preview"),
 ], within=("list", "global"))
 
@@ -52,21 +52,6 @@ def _prompt_for_image_file() -> bytes | None:
             return f.read()
     except Exception:
         return None
-
-
-def _get_mime_type(data: bytes) -> str:
-    """Sniff an image's MIME type from its magic bytes; defaults to JPEG."""
-    if data.startswith(b'\xFF\xD8\xFF'):
-        return 'image/jpeg'
-    elif data.startswith(b'\x89PNG'):
-        return 'image/png'
-    elif data.startswith(b'GIF8'):
-        return 'image/gif'
-    elif data.startswith(b'BM'):
-        return 'image/bmp'
-    elif data.startswith(b'RIFF') and b'WEBP' in data[:12]:
-        return 'image/webp'
-    return 'image/jpeg'
 
 
 # Sentinel returned by pick_nearby_cover when the user chooses "no art here".
@@ -311,11 +296,11 @@ def create_frame(tag_id: str, value: Any) -> Frame | None:
                 data = value.get('data') or b''
                 if not isinstance(data, bytes) or not data:
                     return None
-                return APIC(encoding=3, mime=_get_mime_type(data),
+                return APIC(encoding=3, mime=picture_mime(data),
                             type=int(value.get('type', 3)), desc=str(value.get('desc', '')),
                             data=data)
             if isinstance(value, bytes) and len(value) > 0:
-                return APIC(encoding=3, mime=_get_mime_type(value), type=3, desc='', data=value)
+                return APIC(encoding=3, mime=picture_mime(value), type=3, desc='', data=value)
             return None
 
         if info.frame_type == 'TEXT':
@@ -430,7 +415,7 @@ def create_apic_frame(data: bytes, mime: str = '', pic_type: int = 3, desc: str 
         return None
 
     if not mime:
-        mime = _get_mime_type(data)
+        mime = picture_mime(data)
 
     if not isinstance(pic_type, int):
         pic_type = 3
@@ -987,32 +972,61 @@ def prompt_for_value(tag_id: str, current_value: Any = None, initial_people: lis
     if multivalue and force_plain is None:
         plain = len(mv_vals) < 2
 
-    # Run the editor, flipping raw↔widget whenever Ctrl-T returns MODE_TOGGLE.
-    prompt_chrome._value_toggle_enabled = has_widget_toggle
-    prompt_chrome._toggle_hint_label = 'values' if multivalue else 'widget'
-    prompt_chrome._toggle_carry = None
-    try:
-        while True:
-            res = _edit_once(plain)
-            if res is prompt.MODE_TOGGLE:
-                # Carry a half-typed text value into the list editor so it isn't
-                # lost when expanding from the field.
-                if multivalue and prompt_chrome._toggle_carry is not None:
-                    carry = prompt_chrome._toggle_carry.strip()
-                    mv_vals = [carry] if carry else []
-                prompt_chrome._toggle_carry = None
-                plain = not plain
-                continue
-            return res
-    finally:
-        prompt_chrome._value_toggle_enabled = False
-        prompt_chrome._toggle_hint_label = 'widget'
+    def _widget():
+        """The smart side, taking over whatever was half-typed on the raw one
+        so expanding a field into the list editor doesn't lose it."""
+        carry = prompt.toggle_carry()
+        if multivalue and carry is not None:
+            mv_vals[:] = [carry.strip()] if carry.strip() else []
+        return _edit_once(False)
+
+    if not has_widget_toggle:               # the "widget" here *is* the text field
+        return _edit_once(plain)
+    return prompt.with_raw_fallback(_widget, lambda: _edit_once(True), plain=plain,
+                                    label='values' if multivalue else 'widget')
 
 
 def display_tag_id(tag_id: str) -> str:
     """Human-facing form of a frame key: drop a trailing ':' from an empty
     descriptor (e.g. mutagen's "APIC:" / "TXXX:" key → "APIC" / "TXXX")."""
     return tag_id[:-1] if tag_id.endswith(':') else tag_id
+
+
+def tag_facts(kind: str, key: str) -> tuple[str, str, str, str | None]:
+    """How to show and edit one tag, whatever kind of tag block it sits in:
+    (what to print as its id, its friendly name, its UI category, and the ID3
+    frame the registry describes it by — None for a key no field knows).
+
+    An MP4 atom or a Vorbis key is matched to its library field and the field
+    to its ID3 frame (tag_formats.field_of_key → home), so one tag reads and
+    edits the same way whichever format it is sitting in. The registry stays
+    the source of names and categories; it just stops being the gate."""
+    from backtrack.id3.tag_formats import (CREDIT_KEYS, PAIR_HOMES, TOTAL_FIELDS, field_of_key,
+                                           home, label_for, splits_pair)
+    if kind == 'id3':
+        info = get_tag_info(key)
+        # A frame keyed by a descriptor is named by that descriptor, not by
+        # the generic "Custom frame": a TXXX:TRANSCRIPTION is a transcription
+        # here exactly as its Vorbis and MP4 counterparts are.
+        name = (label_for('id3', key) if ':' in key and field_of_key('id3', key)
+                else (info.name[0] if info else ''))
+        return display_tag_id(key), name, get_tag_category(key), key
+    if kind == 'vorbis' and key.upper() in CREDIT_KEYS:
+        # A credit is a key of its own here rather than a row of ID3's one
+        # people frame, so no single field holds it: named from the key.
+        return key, key.capitalize(), 'people', None
+    field = field_of_key(kind, key)
+    if field in TOTAL_FIELDS:
+        return key, label_for(kind, key), 'number', None
+    frame = home(field, 'id3') if field else ''
+    info = get_tag_info(frame) if frame else None
+    if info is None:
+        return key, label_for(kind, key), '', None
+    category = get_tag_category(frame)
+    if field in PAIR_HOMES and splits_pair(kind, field):
+        category = 'number'               # the total is a key of its own here
+    name = label_for(kind, key) if ':' in frame else info.name[0]
+    return key, name, category, frame
 
 
 def summarize_tag_value(tag_id: str, raw_frame, display: bool = False) -> str:
@@ -1131,41 +1145,45 @@ def apply_bulk_operation_to_files(
 ) -> tuple[int, int]:
     """Apply one set/rename/delete operation across multiple files, saving and refreshing
     the library cache for each one changed. Returns (success_count, fail_count)."""
+    from backtrack.id3 import tag_writer as _tw
     success_count = 0
     fail_count = 0
 
-    for path in file_paths:
-        try:
-            audio = load_id3(path)
-            changed = False
+    with _tw.undoable(f"{operation.title()} {', '.join(tag_ids)} "
+                      f"\u00b7 {ui.plural(len(file_paths), 'file')}"):
+        for path in file_paths:
+            try:
+                audio = load_id3(path)
+                changed = False
 
-            for tag_id in tag_ids:
-                if operation == 'set':
-                    if apply_bulk_edit(audio, tag_id, 'set', target_value):
-                        changed = True
-                        success_count += 1
-                    else:
-                        fail_count += 1
-                elif operation == 'rename':
-                    if apply_bulk_edit(audio, tag_id, 'rename', new_tag_id=target_value):
-                        changed = True
-                        success_count += 1
-                    else:
-                        fail_count += 1
-                elif operation == 'delete':
-                    if apply_bulk_edit(audio, tag_id, 'delete'):
-                        changed = True
-                        success_count += 1
-                    else:
-                        fail_count += 1
+                for tag_id in tag_ids:
+                    if operation == 'set':
+                        if apply_bulk_edit(audio, tag_id, 'set', target_value):
+                            changed = True
+                            success_count += 1
+                        else:
+                            fail_count += 1
+                    elif operation == 'rename':
+                        if apply_bulk_edit(audio, tag_id, 'rename', new_tag_id=target_value):
+                            changed = True
+                            success_count += 1
+                        else:
+                            fail_count += 1
+                    elif operation == 'delete':
+                        if apply_bulk_edit(audio, tag_id, 'delete'):
+                            changed = True
+                            success_count += 1
+                        else:
+                            fail_count += 1
 
-            if changed:
-                save_id3(audio, path)
-                if library is not None:
-                    with quietly():
-                        refresh_library_entry(library, path)
-        except (mutagen.id3.ID3NoHeaderError, OSError, ValueError, mutagen.MutagenError):  # type: ignore[reportPrivateImportUsage]
-            fail_count += len(tag_ids)
+                if changed:
+                    _tw.note(path)
+                    save_id3(audio, path)
+                    if library is not None:
+                        with quietly():
+                            refresh_library_entry(library, path)
+            except (mutagen.id3.ID3NoHeaderError, OSError, ValueError, mutagen.MutagenError):  # type: ignore[reportPrivateImportUsage]
+                fail_count += len(tag_ids)
 
     return success_count, fail_count
 

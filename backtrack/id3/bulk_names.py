@@ -358,7 +358,7 @@ def derive_from_filename(paths: list, library: list, header) -> None:
         skipped=skipped_fmt)
     applied = bo.apply_changes(
         plan, library, bo.derive_writer(derived, apply_fields, overwrite),
-        selected=apply_paths)
+        selected=apply_paths, what="Derived tags from the file names")
     ui.show_status(bo.summarise(applied, "Derived tags for",
                                       skipped_note="untaggable skipped"))
 
@@ -464,6 +464,7 @@ def rename_files_op(paths: list, library: list, header) -> None:
 
     todo = [(p, os.path.join(os.path.dirname(p), n))
             for (p, o, n) in changed if p in apply_set]
-    applied = bo.rename_files(todo, library)
+    with tw.undoable(f"Renamed · {ui.plural(len(todo), 'file')}"):
+        applied = bo.rename_files(todo, library)
     applied.skipped = skipped_fmt
     ui.show_status(bo.summarise(applied, "Renamed"))

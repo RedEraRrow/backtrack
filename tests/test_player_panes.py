@@ -153,3 +153,14 @@ class PlacesTest(unittest.TestCase):
             pu.arrange_key('RIGHT')                    # towards the player: below it
             self.assertIn(['lyrics', 'below'], pu._ui_state['panels']['wide'])
         pu._ui_state['arranging'] = None
+
+    def test_arrange_picks_the_panel_clicked(self):
+        pu._ui_state.update(panels={'wide': [['people', 'right'], ['lyrics', 'right']], 'tall': []},
+                            arranging='lyrics')
+        pu._frame.update(panel_order=['people', 'lyrics'], shape='wide',
+                         panel_boxes={'people': (3, 10, 100, 140), 'lyrics': (11, 30, 100, 140)})
+        self.assertTrue(pu.arrange_key('MOUSE_CLICK:0:5:120'))
+        self.assertEqual(pu._ui_state['arranging'], 'people')
+        self.assertTrue(pu.arrange_key('MOUSE_CLICK:0:5:20'))        # off them: it waits
+        self.assertEqual(pu._ui_state['arranging'], 'people')
+        pu._ui_state['arranging'] = None

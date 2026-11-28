@@ -116,7 +116,7 @@ def renumber_tracks_op(paths: list, library: list, header) -> None:
     applied = bo.apply_changes(
         state['plan'], library,
         lambda c: tw.write_fields(c.path, c.fields, {'track'}, overwrite=True),
-        selected=state['apply_set'] & {c.path for c in state['plan'].changed})
+        selected=state['apply_set'] & {c.path for c in state['plan'].changed}, what="Renumbered")
     ui.show_status(bo.summarise(applied, "Renumbered"))
 
 
@@ -220,6 +220,27 @@ def import_lyrics_op(paths: list, library: list, header) -> None:
                       count=ui.plural(len(plan.changes), "track"), changing="with a lyrics file",
                       unchanged=lambda c: "no lyrics file", skipped=plan.skipped,
                       columns=_STRIP_LENGTH_COLUMNS, positions=False)
+
+
+def fetch_lyrics_op(paths: list, library: list, header) -> None:
+    """Find each track's lyrics on LRCLIB in the background (Activity follows
+    it), asking first whether lyrics a track has already are replaced."""
+    from backtrack.lyrics import files as lyric_files, online
+    have = sum(bool(lyric_files.track_lyrics(p)[0]) for p in paths)
+    force = False
+    if have == len(paths):
+        if not prompt.confirm(f"{'It has' if have == 1 else f'All {have} have'} lyrics already: replace them?"):
+            return
+        force = True
+    elif have:
+        keep = f"Only the {ui.plural(len(paths) - have, 'track')} without"
+        pick = prompt.select(f"{have} of {len(paths)} have lyrics already:", header=header("Fetch lyrics"),
+                             choices=[keep, "All of them, replacing what's there"])
+        if not pick:
+            return
+        force = pick != keep
+    online.start(paths, library, force)
+    ui.show_status("Fetching lyrics in the background: Activity shows how it's going.")
 
 
 def export_lyrics_op(paths: list, library: list, header) -> None:
@@ -356,11 +377,13 @@ def bulk_id3_manager(library: list, album_name: str | None = None, paths: list |
             "Strip stale length tags",
             "Import lyrics from files",
             "Export lyrics to files…",
+            "Fetch lyrics online…",
         ]
         if _trim.HAS_FFMPEG:
             # Hidden rather than offered and failing at the keypress.
             _automation_choices.append("Trim tracks…")
             _automation_choices.append("Measure loudness / set ReplayGain…")
+            _automation_choices.append("Convert to another format…")
         _automation_choices += ["Set picture type", "Copy from first track"]
         operation = prompt.select(
             "Automation:",
@@ -385,8 +408,10 @@ def bulk_id3_manager(library: list, album_name: str | None = None, paths: list |
         "Strip stale length tags": "Strip Length Tags",
         "Import lyrics from files": "Import Lyrics",
         "Export lyrics to files…": "Export Lyrics",
+        "Fetch lyrics online…": "Fetch Lyrics",
         "Trim tracks…": "Trim Tracks",
         "Measure loudness / set ReplayGain…": "Apply ReplayGain",
+        "Convert to another format…": "Convert",
         "Set picture type": "Set Picture Type",
         "Set value": "Set Common Value",
         "Copy from first track": "Copy From First Track",
@@ -433,6 +458,10 @@ def bulk_id3_manager(library: list, album_name: str | None = None, paths: list |
     if operation == "Apply ReplayGain":
         apply_replaygain_op(album_tracks, library, _bulk_header)
         return
+    if operation == "Convert":
+        from backtrack.convert import convert_op
+        convert_op(album_tracks, library, _bulk_header)
+        return
     if operation == "Reflow Discs":
         reflow_discs_op(album_tracks, library, _bulk_header)
         return
@@ -441,6 +470,9 @@ def bulk_id3_manager(library: list, album_name: str | None = None, paths: list |
         return
     if operation == "Export Lyrics":
         export_lyrics_op(album_tracks, library, _bulk_header)
+        return
+    if operation == "Fetch Lyrics":
+        fetch_lyrics_op(album_tracks, library, _bulk_header)
         return
 
     if not all_tag_counts and operation not in ("Add New Tag",):
@@ -756,103 +788,105 @@ def bulk_id3_manager(library: list, album_name: str | None = None, paths: list |
 
     count_modified = 0
     count_other_fmt = 0
-    for path in ui.progress_iter(album_tracks, "Writing tags", name=os.path.basename):
-        # These operations are ID3/MP3-only; skip other formats without erroring.
-        if tag_kind(path) != 'id3':
-            count_other_fmt += 1
-            continue
-        try:
+    with tw.undoable(f"{operation} · {ui.plural(len(album_tracks), 'file')}"):
+        for path in ui.progress_iter(album_tracks, "Writing tags", name=os.path.basename):
+            # These operations are ID3/MP3-only; skip other formats without erroring.
+            if tag_kind(path) != 'id3':
+                count_other_fmt += 1
+                continue
             try:
-                audio = load_id3(path)
-            except mutagen.id3.ID3NoHeaderError:  # type: ignore[reportPrivateImportUsage]
-                # Untagged MP3: adding or setting a tag creates tags from nothing;
-                # for the other operations there is nothing to change.
-                if operation not in ("Add New Tag", "Set Common Value"):
-                    continue
-                audio = ID3()
-            changed = False
+                try:
+                    audio = load_id3(path)
+                except mutagen.id3.ID3NoHeaderError:  # type: ignore[reportPrivateImportUsage]
+                    # Untagged MP3: adding or setting a tag creates tags from nothing;
+                    # for the other operations there is nothing to change.
+                    if operation not in ("Add New Tag", "Set Common Value"):
+                        continue
+                    audio = ID3()
+                changed = False
 
-            if operation == "Add New Tag":
-                if target_tag_id is None:
-                    continue
-                if target_val is None:
-                    continue
-                new_frame = create_frame(target_tag_id, target_val)
-                if new_frame:
-                    audio.add(new_frame)
-                    changed = True
+                if operation == "Add New Tag":
+                    if target_tag_id is None:
+                        continue
+                    if target_val is None:
+                        continue
+                    new_frame = create_frame(target_tag_id, target_val)
+                    if new_frame:
+                        audio.add(new_frame)
+                        changed = True
 
-            if apic_tags and path in apic_apply:
-                if new_apic_frame is not None:
-                    # A replace clears every selected art frame and writes the new
-                    # one ONCE (the frames share the `APIC:desc` hash key). Tracks
-                    # with no art yet get the cover too.
-                    for tag in apic_tags:
-                        audio.delall(tag)
-                    audio.add(new_apic_frame)
-                    changed = True
-                else:
-                    # Description / type edits need an existing frame to edit.
-                    for tag in apic_tags:
-                        if tag not in audio:
-                            continue
+                if apic_tags and path in apic_apply:
+                    if new_apic_frame is not None:
+                        # A replace clears every selected art frame and writes the new
+                        # one ONCE (the frames share the `APIC:desc` hash key). Tracks
+                        # with no art yet get the cover too.
+                        for tag in apic_tags:
+                            audio.delall(tag)
+                        audio.add(new_apic_frame)
+                        changed = True
+                    else:
+                        # Description / type edits need an existing frame to edit.
+                        for tag in apic_tags:
+                            if tag not in audio:
+                                continue
+                            if operation == "Delete Tags":
+                                audio.pop(tag)
+                                changed = True
+                            elif new_apic_desc is not None:
+                                # `desc` is part of the hash key, so re-key the frame
+                                # rather than mutating it in place under a stale key.
+                                frame = audio.pop(tag)
+                                frame.desc = new_apic_desc
+                                audio.add(frame)
+                                changed = True
+                            elif new_apic_type is not None:
+                                audio[tag].type = new_apic_type
+                                changed = True
+
+                for tag in non_apic_tags:
+                    if operation == "Copy From First Track":
+                        src_frame = copy_source_frames.get(tag)
+                        if src_frame is not None and path != album_tracks[0]:
+                            import copy as _copy
+                            audio.delall(tag)
+                            audio.add(_copy.deepcopy(src_frame))
+                            changed = True
+                        continue
+                    # One frame at a time through apply_bulk_edit, the same
+                    # set/rename/delete the CLI uses.
+                    if operation == "Set Common Value":
+                        # Every track gets the value, the ones without the tag
+                        # included: setting it is making it so. A literal value, or
+                        # a per-file one from the regex spec (a find-and-replace on
+                        # the old value has nothing to work on where there's none).
+                        if set_spec is None:
+                            new_val = target_val
+                        else:
+                            new_val = _compute_set_value(set_spec, audio.get(tag), path)
+                        if new_val is None:
+                            continue   # no match / not applicable: leave it as it is
+                        # An invalid value keeps the old frame (apply_bulk_edit
+                        # builds the new one before removing anything).
+                        if apply_bulk_edit(audio, tag, 'set', new_val):
+                            changed = True
+                        else:
+                            ui.show_error(
+                                f"{os.path.basename(path)}: {new_val!r} isn't a valid {tag}, so the old value stays")
+                    elif tag in audio:
                         if operation == "Delete Tags":
-                            audio.pop(tag)
-                            changed = True
-                        elif new_apic_desc is not None:
-                            # `desc` is part of the hash key, so re-key the frame
-                            # rather than mutating it in place under a stale key.
-                            frame = audio.pop(tag)
-                            frame.desc = new_apic_desc
-                            audio.add(frame)
-                            changed = True
-                        elif new_apic_type is not None:
-                            audio[tag].type = new_apic_type
-                            changed = True
+                            changed |= apply_bulk_edit(audio, tag, 'delete')
+                        elif operation == "Rename Tags":
+                            if target_val is not None:
+                                changed |= apply_bulk_edit(audio, tag, 'rename', new_tag_id=target_val)
 
-            for tag in non_apic_tags:
-                if operation == "Copy From First Track":
-                    src_frame = copy_source_frames.get(tag)
-                    if src_frame is not None and path != album_tracks[0]:
-                        import copy as _copy
-                        audio.delall(tag)
-                        audio.add(_copy.deepcopy(src_frame))
-                        changed = True
-                    continue
-                # One frame at a time through apply_bulk_edit, the same
-                # set/rename/delete the CLI uses.
-                if operation == "Set Common Value":
-                    # Every track gets the value, the ones without the tag
-                    # included: setting it is making it so. A literal value, or
-                    # a per-file one from the regex spec (a find-and-replace on
-                    # the old value has nothing to work on where there's none).
-                    if set_spec is None:
-                        new_val = target_val
-                    else:
-                        new_val = _compute_set_value(set_spec, audio.get(tag), path)
-                    if new_val is None:
-                        continue   # no match / not applicable: leave it as it is
-                    # An invalid value keeps the old frame (apply_bulk_edit
-                    # builds the new one before removing anything).
-                    if apply_bulk_edit(audio, tag, 'set', new_val):
-                        changed = True
-                    else:
-                        ui.show_error(
-                            f"{os.path.basename(path)}: {new_val!r} isn't a valid {tag}, so the old value stays")
-                elif tag in audio:
-                    if operation == "Delete Tags":
-                        changed |= apply_bulk_edit(audio, tag, 'delete')
-                    elif operation == "Rename Tags":
-                        if target_val is not None:
-                            changed |= apply_bulk_edit(audio, tag, 'rename', new_tag_id=target_val)
-
-            if changed:
-                save_id3(audio, path)   # explicit path: works for a fresh ID3 too
-                count_modified += 1
-                with quietly():
-                    refresh_library_entry(library, path)
-        except Exception as e:
-            ui.show_error(f"couldn't process {os.path.basename(path)}: {e}")
+                if changed:
+                    tw.note(path)
+                    save_id3(audio, path)   # explicit path: works for a fresh ID3 too
+                    count_modified += 1
+                    with quietly():
+                        refresh_library_entry(library, path)
+            except Exception as e:
+                ui.show_error(f"couldn't process {os.path.basename(path)}: {e}")
 
     msg = f"Done: {ui.plural(count_modified, 'file')}."
     if count_other_fmt:

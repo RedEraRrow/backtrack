@@ -45,18 +45,18 @@ def tag_credits(audio) -> list[tuple[str, str]]:
 
 def lines_of(pairs: list, width: int, rows: int) -> list[str]:
     """(label, value) pairs as rows of a panel: the value, its label dim before
-    it, wrapping under itself when it's long; a None label is a heading, '' a
-    blank row. Cut to `rows`."""
+    it, wrapping under itself when it's long (one with shorter forms, ui.Forms,
+    the longest that fits first); ('', '') a blank row. Cut to `rows`."""
     label_w = min(max((ui.visual_len(k) for k, v in pairs if k), default=0), max(6, width // 3))
+    label_of = lambda k: k.fit(label_w) if isinstance(k, ui.Forms) else ui.truncate_text(k, label_w)   # noqa: E731
     out = []
     for k, v in pairs:
-        if k is None:
-            out.append(f"{C.HEADING}{ui.truncate_text(v, width)}{C.RESET}")
-        elif not k and not v:
+        if not k and not v:
             out.append("")
         else:
             room = max(1, width - label_w - 2)
-            label = f"{C.DIM}{ui.truncate_text(k, label_w):<{label_w}}{C.RESET}  "
+            v = v.fit(room) if isinstance(v, ui.Forms) else v
+            label = f"{C.DIM}{label_of(k):<{label_w}}{C.RESET}  "
             from backtrack.lyrics.formats import _md_rows
             base = C.ITALIC if k in _SMALL_PRINT else ''
             for n, part in enumerate(_md_rows(v, room, base) or [""]):      # a long value wraps under itself
@@ -79,7 +79,7 @@ def _copyright(text: str) -> str:
 @functools.lru_cache(maxsize=8)
 def _plays(path: str, _history_stamp: float, before: float) -> tuple[int, str]:
     """Times played, and when the last play before `before` (this one's start)
-    began, to the minute, from the listening history. An entry is written as a
+    began, to the minute ('YYYY-MM-DD HH:MM'), from the listening history. An entry is written as a
     play ends, stamped then, with how long it lasted."""
     import datetime
     from backtrack.history import get_history
@@ -94,35 +94,31 @@ def _plays(path: str, _history_stamp: float, before: float) -> tuple[int, str]:
             continue
         if not last and ended.timestamp() < before:
             began = ended - datetime.timedelta(seconds=int(str(listened).rstrip('s') or 0))
-            last = began.strftime("%Y-%m-%d %H:%M")
+            last = began.isoformat(' ', 'minutes')
     return n, last
 
 
 def info_pairs(audio, path: str, started: float = 0.0) -> list:
-    """The Info panel: the release (copyright, label, dates, ISRC), the file
-    (format, quality, loudness, size) and its plays."""
+    """The Info panel: the release (copyright, broadcaster, dates, ISRC), the
+    file (its format, the output's, loudness, size) and its plays, a blank row between."""
+    from backbone.datetime_parse import date_forms, when_forms
     pairs: list = []
     release = [("Copyright", _copyright(v)) for v in _frame_texts(audio, 'TCOP')]
-    release += [("Label", v) for v in _frame_texts(audio, 'TPUB')]
     release += [("Broadcaster", v) for v in _frame_texts(audio, 'TRSN')]      # a radio programme's station
     released = _frame_texts(audio, 'TDRL') or _frame_texts(audio, 'TDRC')
-    release += [("Released", released[0])] if released else []
+    release += [("Released", date_forms(released[0]))] if released else []
     first = _frame_texts(audio, 'TDOR') or _frame_texts(audio, 'TORY')
-    release += [("First out", first[0])] if first and first[:1] != released[:1] else []
+    release += [(ui.Forms("First out", "First"), date_forms(first[0]))] if first and first[:1] != released[:1] else []
     release += [("ISRC", v) for v in _frame_texts(audio, 'TSRC')]
     release += [("Web", str(f.url)) for f in (audio.getall('WCOP') if audio else [])]
     if release:
-        pairs += [(None, "Release")] + release + [("", "")]
+        pairs += release + [("", "")]
 
-    from backtrack.music_library import library_entry
+    from backtrack.music_library import format_label, library_entry
     e = library_entry(path) or {}
-    from backtrack.music_library import quality_text
-    quality = quality_text(e.get('sample_rate') or 0, e.get('bit_depth') or "", e.get('channels') or 0,
-                           e.get('bitrate') or 0)
-    pairs += [(None, "File"), ("Format", str(e.get('format') or os.path.splitext(path)[1][1:]).upper())]
-    pairs += [("Quality", quality)] if quality else []
+    pairs += [("Format", format_label({**e, 'format': e.get('format') or os.path.splitext(path)[1][1:].upper()}))]
     gain = _frame_texts(audio, 'TXXX:REPLAYGAIN_TRACK_GAIN') if audio else []
-    pairs += [("ReplayGain", gain[0])] if gain else []
+    pairs += [(ui.Forms("ReplayGain", "Gain"), gain[0])] if gain else []
     from backtrack.playback.session import current_now_playing
     np = current_now_playing() or {}
     pairs += [("Output", np['output'])] if np.get('output') and np.get('file_path') == path else []
@@ -136,7 +132,7 @@ def info_pairs(audio, path: str, started: float = 0.0) -> list:
     except OSError:
         stamp = 0.0
     n, last = _plays(path, stamp, started or float('inf'))
-    pairs += [("", ""), (None, "Plays"), ("Played", ui.plural(n, 'time')), *([("Last", last)] if last else [])]
+    pairs += [("", ""), ("Played", ui.plural(n, 'time')), *([("Last", when_forms(last))] if last else [])]
     return pairs
 
 

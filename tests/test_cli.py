@@ -87,17 +87,21 @@ class CliTest(unittest.TestCase):
 
         A missed patch means a destructive command runs against the real config
         directory. Failing loudly here costs one assertion; not failing here cost
-        a real listening-history log.
+        a real listening-history log, and later a running session that these
+        tests paused, skipped and stopped because the socket it listens on was
+        found outside the temp directory.
         """
         from backtrack import config as cfg
         from backtrack import history as hist
         from backtrack import music_library as ml
+        from backtrack.playback import ipc
 
         for name, path in (('config.CONFIG_DIR', cfg.CONFIG_DIR),
                            ('config.CONFIG_FILE', cfg.CONFIG_FILE),
                            ('music_library.CACHE_DIR', ml.CACHE_DIR),
                            ('music_library.CACHE_PATH', ml.CACHE_PATH),
-                           ('history.HISTORY_FILE', hist.HISTORY_FILE)):
+                           ('history.HISTORY_FILE', hist.HISTORY_FILE),
+                           ('ipc sessions dir', ipc._sessions_dir())):
             self.assertTrue(
                 str(path).startswith(self.tmp),
                 f"{name} is {path}, outside the test directory, refusing to run")
@@ -905,6 +909,37 @@ class LyricsCommandsTest(CliTest):
         code, _out, _err = self.run_cli('lyrics', 'export', self.track,
                                         '--output', self.tmp)
         self.assertEqual(code, out.EXISTS)
+
+    def test_fetch_takes_every_track_in_the_library_given(self):
+        from unittest import mock
+        from backtrack.lyrics import online
+        asked = []
+        def fetch_one(path, force=False, write=True):
+            asked.append(path)
+            return True, 'none', "None found", {}
+        with mock.patch.object(online, 'fetch_one', fetch_one):
+            code, _out, _err = self.run_cli('lyrics', 'fetch', '--library', os.path.join(self.music, 'Duran Duran'))
+        self.assertEqual((code, sorted(asked)), (out.OK, sorted(self.tracks[:2])))
+
+    def test_fetch_tries_failures_again_at_the_end_and_logs_those_still_failing(self):
+        from unittest import mock
+        from backtrack.lyrics import online
+        down, flaky = self.tracks[0], self.tracks[1]
+        asked = []
+        def fetch_one(path, force=False, write=True):
+            asked.append(path)
+            if path == down or asked.count(flaky) == 1 and path == flaky:
+                return False, 'error', "LRCLIB couldn't be asked (timed out)", {}
+            return True, 'none', "None found", {}
+        with mock.patch.object(online, 'fetch_one', fetch_one):
+            code, _out, _err = self.run_cli('lyrics', 'fetch', down, flaky)
+        self.assertEqual((code, asked), (out.FAIL, [down, flaky, down, flaky, down]))
+        self.assertEqual([(p, why) for _when, p, why in online.failures()],
+                         [(down, "LRCLIB couldn't be asked (timed out)")])
+
+        with mock.patch.object(online, 'fetch_one', lambda p, force=False, write=True: (True, 'none', "None found", {})):
+            self.run_cli('lyrics', 'fetch', down)
+        self.assertFalse(online.failure_log().exists())
 
     def test_verify_with_no_script_or_transcript_is_not_found(self):
         code, _out, _err = self.run_cli('lyrics', 'verify', self.track)

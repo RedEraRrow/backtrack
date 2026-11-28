@@ -26,6 +26,8 @@ from mutagen.id3 import ID3
 from backtrack import bulk_pattern as bp
 from backtrack.id3 import tag_writer as tw
 from backtrack.id3.tag_handler import apply_bulk_edit, load_id3, picture_type_name, save_id3
+from backtrack.id3.tag_formats import (field_of_frame, has_home, kind as format_kind, open_tags,
+                                       set_text, texts)
 from backtrack.music_library import refresh_library_entry, first_text
 from backbone import ui
 from backbone.log import log, quietly
@@ -88,6 +90,7 @@ class Applied:
     skipped: int = 0
     kept: int = 0
     unsupported: int = 0
+    stopped: bool = False          # the user stopped it part-way (ui.stop_asked)
 
 
 def _gather(paths: list, reader: Callable[[str], dict],
@@ -123,13 +126,21 @@ def _shows_progress(verb: str, count: Callable[..., int]):
                 return fn(*args, on_event=on_event, **kwargs)
             done = [0]
 
+            from backbone import tasks
+            job = tasks.start(verb, total, cancellable=True)
+
             def tick(_kind, change, _detail):
                 done[0] += 1
+                job.done, job.detail = done[0], os.path.basename(change.path)
                 ui.print_inline_progress(f"{verb} · {os.path.basename(change.path)}", done[0] / total)
             ui.print_inline_progress(verb, 0.0)
             try:
-                return fn(*args, on_event=tick, **kwargs)
+                # Esc between files, so a long write is never a screen you
+                # have to sit through; what it did write still counts.
+                with ui.listening_for_stop():
+                    return fn(*args, on_event=tick, job=job, **kwargs)
             finally:
+                job.finish()
                 ui.clear_inline_progress()
         return run
     return wrap
@@ -142,7 +153,7 @@ def _changes_count(plan, _library, _writer, *, selected=None, **_kw) -> int:
 
 @_shows_progress("Writing tags", _changes_count)
 def apply_changes(plan: Plan, library: list, writer: Callable[[Change], object], *,
-                  selected: set | None = None,
+                  selected: set | None = None, what: str = "Bulk tag edit", job=None,
                   on_event: Callable[[str, Change, str], None] | None = None) -> Applied:
     """Write the selected changes, refreshing the library entry for each one.
 
@@ -152,14 +163,28 @@ def apply_changes(plan: Plan, library: list, writer: Callable[[Change], object],
     `(kind, change, detail)` with kind `'written'`, `'skipped'` or `'error'`: it
     is how progress reaches a terminal and how `--json` emits one line per file.
 
+    The whole run is one thing the user can take back (`tag_writer.undoable`),
+    called `what` in Activity: every bulk operation writes through here, so
+    none of them has to remember to.
+
     A failed library refresh is swallowed: the tag write already succeeded, and
     the background sync will pick the file up regardless.
     """
     sel = selected if selected is not None else {c.path for c in plan.changed}
     out = Applied(skipped=plan.skipped)
+    with tw.undoable(f"{what} \u00b7 {ui.plural(len(sel), 'file')}"):
+        return _apply_each(plan, library, writer, sel, out, on_event, job)
+
+
+def _apply_each(plan: Plan, library: list, writer, sel: set, out: Applied, on_event, job) -> Applied:
+    """apply_changes' loop, inside the undo entry it opened. Esc between files
+    stops it: what it wrote stands, and the rest is left alone."""
     for change in plan.changes:
         if change.path not in sel:
             continue
+        if ui.stop_asked(job):
+            out.stopped = True
+            break
         try:
             result = writer(change)
         except Exception as exc:
@@ -201,6 +226,8 @@ def summarise(applied: Applied, verb: str, noun: str = "file",
     """
     from backbone import ui
     msg = f"{verb} {ui.plural(applied.written, noun)}."
+    if applied.stopped:
+        msg += " Stopped part-way."
     if applied.kept:
         msg += f" {applied.kept} {kept_note}."
     if applied.unsupported:
@@ -376,6 +403,7 @@ def strip_length_writer(change: Change) -> None:
     audio = ID3(change.path)
     for frame in change.fields.get('delete', ()):
         apply_bulk_edit(audio, frame, 'delete')
+    tw.note(change.path)                 # inside apply_changes' undo entry
     save_id3(audio, change.path)
 
 
@@ -626,7 +654,7 @@ def derive_writer(derived: dict, apply_fields: set, overwrite: bool) -> Callable
 # ---------------------------------------------------------------------------
 
 @_shows_progress("Renaming", lambda pairs, *_a, **_k: len(pairs))
-def rename_files(pairs: list, library: list, *,
+def rename_files(pairs: list, library: list, *, job=None,
                  on_event: Callable[[str, Change, str], None] | None = None) -> Applied:
     """Rename `(old, new)` pairs collision-safely, keeping the library in step.
 
@@ -642,6 +670,12 @@ def rename_files(pairs: list, library: list, *,
     staged: list[tuple[str, str, str]] = []
     moves: dict[str, str] = {}
     for orig, final in pairs:
+        # Esc stops it here, in the staging phase, where nothing is half-done:
+        # what has been staged still goes on to its final name below. Between
+        # the two phases there is no safe place to stop, so it isn't offered.
+        if ui.stop_asked(job):
+            out.stopped = True
+            break
         try:
             fd, tmp = tempfile.mkstemp(prefix='.rn_', dir=os.path.dirname(orig),
                                        suffix=os.path.splitext(orig)[1])
@@ -673,6 +707,7 @@ def rename_files(pairs: list, library: list, *,
         _emit(on_event, 'written', Change(path=orig, why=os.path.basename(final)),
               os.path.basename(final))
         moves[orig] = final
+    tw.note_moves(moves)
     _carry_sidecars(moves)
     from backtrack import books, history
     from backtrack.playback.session import repoint_saved_queue
@@ -706,7 +741,7 @@ def _carry_sidecars(moves: dict) -> None:
 @_shows_progress("Embedding covers", lambda covers, *_a, selected=None, **_k: sum(
     1 for p, image in covers.items() if image and (selected is None or p in selected)))
 def apply_covers(covers: dict, library: list, *, overwrite: bool = False,
-                 selected: set | None = None,
+                 selected: set | None = None, job=None,
                  on_event: Callable[[str, Change, str], None] | None = None) -> Applied:
     """Embed `{track path: image path}`, reading each image at most once.
 
@@ -720,6 +755,9 @@ def apply_covers(covers: dict, library: list, *, overwrite: bool = False,
     for path, image in covers.items():
         if not image or (selected is not None and path not in selected):
             continue
+        if ui.stop_asked(job):
+            out.stopped = True
+            break
         if image not in cache:
             cache[image] = cm.read_image(image)
         read = cache[image]
@@ -751,40 +789,62 @@ def apply_covers(covers: dict, library: list, *, overwrite: bool = False,
 
 @_shows_progress("Writing tags", lambda per_path, *_a, **_k: len(per_path))
 def apply_frame_writes(per_path: dict, library: list, *,
-                       overwrite: bool = True,
+                       overwrite: bool = True, job=None,
                        on_event: Callable[[str, Change, str], None] | None = None) -> Applied:
-    """Write raw ID3 frames: `{path: [(frame_id, value), …]}`. MP3 only.
+    """Write raw frames: `{path: [(frame_id, value), …]}`, named by their ID3
+    frame but written wherever the file keeps that field.
 
     The shared tail of *Assign by range/schedule* and *Apply sort orders*, which
     both replace whole frames rather than writing a `tag_writer` field. Under
-    fill-blanks a frame that already holds text is left alone.
+    fill-blanks a frame that already holds text is left alone. An MP3 takes any
+    frame; another format takes the ones tag_formats has a home for (a sort
+    order, a title) and quietly keeps the rest for the MP3s.
     """
     from backtrack.id3.tag_handler import create_frame
 
     out = Applied()
+    with tw.undoable(f"Wrote tags \u00b7 {ui.plural(len(per_path), 'file')}"):
+        return _frame_writes(per_path, library, overwrite, on_event, create_frame, out, job)
+
+
+def _frame_writes(per_path: dict, library: list, overwrite: bool, on_event, create_frame,
+                  out: Applied, job) -> Applied:
+    """apply_frame_writes' loop, inside the undo entry it opened. Esc between
+    files stops it; what it wrote stands."""
     for path, writes in per_path.items():
+        if ui.stop_asked(job):
+            out.stopped = True
+            break
         change = Change(path=path,
                         why=' · '.join(f"{fid}={val}" for fid, val in writes),
                         fields={fid: val for fid, val in writes})
         try:
-            audio = load_id3(path)
+            k = format_kind(path)
+            tags, save = open_tags(path)
             changed = False
             for frame_id, value in writes:
-                if not overwrite:
-                    existing = audio.get(frame_id)
-                    if first_text(existing):
+                field = field_of_frame(frame_id)
+                if k == 'id3':
+                    if not overwrite and first_text(tags.get(frame_id)):
                         continue
-                frame = create_frame(frame_id, value)
-                if frame is None:
-                    continue
-                audio.delall(frame_id)
-                audio.add(frame)
+                    frame = create_frame(frame_id, value)
+                    if frame is None:
+                        continue
+                    tags.delall(frame_id)
+                    tags.add(frame)
+                else:
+                    if field is None or not has_home(k, field):
+                        continue              # nowhere in this file to put it
+                    if not overwrite and texts(tags, field):
+                        continue
+                    set_text(tags, field, [value])
                 changed = True
             if not changed:
                 out.kept += 1
                 _emit(on_event, 'kept', change, change.why)
                 continue
-            save_id3(audio, path)
+            tw.note(path)
+            save()
         except Exception as exc:
             out.errors += 1
             _emit(on_event, 'error', change, str(exc))

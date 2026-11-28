@@ -374,7 +374,7 @@ standard frame instead whenever one exists.
   disc, genre, year, compilation, cover, sort names). Frames with **no MP4 equivalent** (disc
   subtitle, most binary/sync frames) are skipped **and reported**, never silently dropped.
 - Raw **`.aac`** plays but can't be tagged.
-- Tag *editing* in the single-track editor is **MP3-only**; MP4 files play, scan, and are written by
-  the cross-format **bulk** operations (derive, rename files, album art, renumber, reflow, remove
-  single-disc numbering). **Apply sort orders** is MP3 only, though derive writes MP4 sort atoms
-  for the fields it fills.
+- Tag *editing* in the single-track editor covers every kind of tag. What a format can't hold
+  simply isn't offered there: an MP4 keeps no picture description, no credits and no language code,
+  and timed lyrics are an ID3 frame. **Apply sort orders** and the other bulk operations write
+  every format that has a home for the field.

@@ -126,5 +126,5 @@ def preview_and_apply(plan, library: list, header, writer, verb: str, *, count: 
     if not apply_set:
         ui.show_status("No tracks selected.")
         return
-    applied = bo.apply_changes(plan, library, writer, selected=apply_set)
+    applied = bo.apply_changes(plan, library, writer, selected=apply_set, what=verb)
     ui.show_status(bo.summarise(applied, verb, skipped_note=skipped_note))

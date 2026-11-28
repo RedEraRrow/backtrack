@@ -14,6 +14,7 @@ from backtrack.menus import main_menu
 from backtrack.menus.play import offer_resume
 from backtrack.id3.tag_registry import TAG_REGISTRY
 from backbone.nav import QuitToTerminal
+from backbone.procs import exit_on_signals
 from backbone import prompt, ui
 
 
@@ -138,6 +139,10 @@ def _run(config: dict) -> None:
         ignore_hidden=setting(config, "ignore_hidden_files")
     )
 
+    if ui.was_stopped():
+        ui.show_status("Stopped before the library was read. Nothing saved; "
+                       "re-scan from Settings when you're ready.")
+        return
     save_library_cache(library, _async=False)
     ui.show_status(f"Library built: {ui.plural(len(library), 'track')}.")
 
@@ -224,11 +229,16 @@ def _run_app() -> None:
     theme.apply()
     _wire_keyboard()
     _wire_playback()
+    exit_on_signals()        # a kill unwinds, so the finally below still saves
     ui.enter_alt_screen()
     try:
         _run(config)
     except QuitToTerminal:
         pass  # q from anywhere: unwind straight to the shell.
+    except SystemExit as exc:
+        # Only exit_on_signals raises this here: a kill, not a crash or a quit.
+        log.warning("stopping on a signal (exit %s)", exc.code)
+        raise
     except Exception:
         log.exception("crashed")
         raise

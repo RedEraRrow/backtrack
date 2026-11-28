@@ -6,7 +6,7 @@ from backbone import prompt
 from backbone import ui
 from backtrack.music_library import (
     get_grouped_data, get_group_sort_key, format_tag_values, to_num, sort_tracks, sort_albums,
-    resolve_levels, library_of, album_credit, chapter_label, is_audiobook,
+    resolve_levels, library_of, album_credit, chapter_label, disc_label, disc_of, is_audiobook,
 )
 from backtrack import books
 from backtrack.config import load_config, music_dirs, library_name
@@ -496,26 +496,24 @@ def _category_keys(cfg: dict, scope: str | None) -> list:
 
 def _heading(name: str, tracks: list) -> list:
     """A disc's or work's cells: its name (in GROUP, a group's title), from
-    the number column on across the title's, and how long it runs in the
-    duration's."""
-    secs = sum(t.get('duration') or 0 for t in tracks)
-    return [(name, 'group'), None, None, ui.format_time(int(secs)) if secs else ""]
+    the number column on across the title's. How long it runs is in the preview."""
+    return [(name, 'group'), None, None]
 
 
 def _track_rows(final_tracks: list, cfg: dict) -> tuple:
     """A track list's rows (disc and work headings, tracks, a book's chapters in
     its file's place), with each disc's and work's tracks: (rows, by disc, by work).
     A heading is a row of its own, its name and what it holds, a blank row
-    before each disc after the first; a track is its number, title, any
-    featured artist and its length."""
-    discs = {str(t.get('disc', '1')) for t in final_tracks}
+    before each disc after the first; a track is its number, title and any
+    featured artist (its length is in the preview)."""
+    discs = {disc_label(disc_of(t)) for t in final_tracks}
     has_multiple_discs = len(discs) > 1
     disc_track_map: dict = {}
     work_track_map: dict = {}
     by_disc: dict = {}
     by_work: dict = {}
     for t in final_tracks:
-        disc_val, work = str(t.get('disc', '1')), t.get('work', '').strip()
+        disc_val, work = disc_label(disc_of(t)), t.get('work', '').strip()
         disc_track_map.setdefault(disc_val, []).append(t['path'])
         by_disc.setdefault(disc_val, []).append(t)
         if work:
@@ -526,7 +524,7 @@ def _track_rows(final_tracks: list, cfg: dict) -> tuple:
     track_choices: list = []
     current_disc = current_work = None
     for t in final_tracks:
-        disc_val, work = str(t.get('disc', '1')), t.get('work', '').strip()
+        disc_val, work = disc_label(disc_of(t)), t.get('work', '').strip()
         if has_multiple_discs and disc_val != current_disc:
             if track_choices:
                 track_choices.append(prompt.separator(""))
@@ -541,12 +539,11 @@ def _track_rows(final_tracks: list, cfg: dict) -> tuple:
         # An audiobook file with chapters lists them in its place.
         chapters = t.get('chapters') or []
         if chapters and is_audiobook(t['path'], cfg):
-            for i, (start, _title) in enumerate(chapters):
-                end = chapters[i + 1][0] if i + 1 < len(chapters) else (t.get('duration') or start)
+            for i in range(len(chapters)):
                 label = chapter_label(chapters, i)[0]
                 track_choices.append(prompt.Choice(
                     title=label, value=f"{t['path']}{CHAPTER_SEP}{i}",
-                    cells=["", label, "", ui.format_time(int(end - start))]))
+                    cells=["", label, ""]))
             continue
 
         # to_num: a hand-typed movement like "II" or "2a" can't crash the list.
@@ -561,10 +558,9 @@ def _track_rows(final_tracks: list, cfg: dict) -> tuple:
         _aa = (t.get('album_artist') or '').strip()
         _ar = (t.get('artist') or '').strip()
         _artist = _ar if (_ar and _ar.lower() != _aa.lower()) else ""
-        _dur = t.get('duration') or 0
         track_choices.append(prompt.Choice(
             title=label, value=t['path'],
-            cells=[num, name, format_tag_values(_artist), ui.format_time(int(_dur)) if _dur else ""]))
+            cells=[num, name, format_tag_values(_artist)]))
 
     return track_choices, disc_track_map, work_track_map
 

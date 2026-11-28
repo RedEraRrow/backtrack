@@ -2,6 +2,7 @@
 from __future__ import annotations
 import datetime
 from backbone import prompt
+from backbone.datetime_parse import when_forms
 from backbone import ui
 from backtrack.music_library import format_tag_values, track_title
 from backtrack.history import get_history
@@ -20,35 +21,9 @@ _HISTORY_COLUMNS = [
     prompt.Column(style='primary', flex=True),
     prompt.Column(style='dynamic-dim', max_frac=0.24, priority=4),
     prompt.Column(style='release', max_frac=0.24, priority=1),
-    prompt.Column(style='dynamic-dim', align='right', pin=True, priority=3),
+    prompt.Column(style='dynamic-dim', align='right', pin=True, priority=3, max_width=18),   # 08 Mar 2019, 14:30 at most
     prompt.Column(style='dynamic-dim', align='right', pin=True, priority=2),
 ]
-
-
-def _relative_time(ts: str, now: "datetime.datetime | None" = None) -> str:
-    """Human 'x ago' for a history timestamp; falls back to the raw date."""
-    try:
-        dt = datetime.datetime.fromisoformat(ts.strip()[:19])
-    except (ValueError, AttributeError):
-        return (ts or '')[:16]
-    now = now or datetime.datetime.now()
-    secs = (now - dt).total_seconds()
-    if secs < 60:
-        return "just now"
-    mins = secs / 60
-    if mins < 60:
-        return f"{int(mins)}m ago"
-    hrs = mins / 60
-    if hrs < 24:
-        return f"{int(hrs)}h ago"
-    days = hrs / 24
-    if days < 2:
-        return "yesterday"
-    if days < 7:
-        return f"{int(days)}d ago"
-    if days < 28:
-        return f"{int(days / 7)}w ago"
-    return dt.strftime("%d %b %Y")
 
 
 def _nice_dur(raw: str) -> str:
@@ -102,7 +77,7 @@ def _history_screen(library: list, place):
             artist = album = ''
         choices.append(prompt.Choice(
             title=title, value=path,
-            cells=[title, artist, album, _relative_time(ts, now), _nice_dur(dur)]))
+            cells=[title, artist, album, when_forms(ts.strip()[:19], now), _nice_dur(dur)]))
 
     _show_editor = setting(load_config(), "show_metadata_editor")
 

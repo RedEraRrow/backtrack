@@ -339,12 +339,13 @@ def _meta_left_lines(audio, file_path: str, max_val_w: int) -> list[str]:
         """Truncate text to max_val_w with an ellipsis."""
         return ui.truncate_text(text, max(1, max_val_w), placeholder='…')
 
-    def _scroll(text: str) -> str:
-        """Fit text to max_val_w by scrolling through it (ui.marquee), and say
-        the view needs redrawing while it does."""
+    def _scroll(text: str, line: str) -> str:
+        """Fit text to max_val_w by scrolling through it (ui.marquee_at, so a
+        new track is read from its beginning), and say the view needs
+        redrawing while it does."""
         if ui.visual_len(text) > max(1, max_val_w):
             _ui_state['scrolling'] = True
-        return ui.marquee(text, max(1, max_val_w), time.monotonic())
+        return ui.marquee_at(f"player.{line}", text, max(1, max_val_w))
 
     _ui_state['scrolling'] = False
 
@@ -375,7 +376,7 @@ def _meta_left_lines(audio, file_path: str, max_val_w: int) -> list[str]:
 
     lines: list[str] = []
     if title:
-        lines.append(f"{C.BOLD}{_scroll(title)}{C.RESET}")
+        lines.append(f"{C.BOLD}{_scroll(title, 'title')}{C.RESET}")
 
     # Album and artist ALWAYS show; the 'm' toggle only governs the extras below.
     if artist and album:
@@ -383,7 +384,7 @@ def _meta_left_lines(audio, file_path: str, max_val_w: int) -> list[str]:
     else:
         second = artist or album
     if second:
-        lines.append(f"{C.DIM}{_scroll(second)}{C.RESET}")
+        lines.append(f"{C.DIM}{_scroll(second, 'second')}{C.RESET}")
 
     if _ui_state['show_metadata']:
         details: list[str] = []

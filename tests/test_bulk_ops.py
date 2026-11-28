@@ -8,7 +8,10 @@ import unittest
 
 from mutagen.id3 import ID3, APIC, TRCK, TPOS, TLEN, TDLY  # type: ignore[reportPrivateImportUsage]
 
+from _media import make_audio, needs_ffmpeg
 from backtrack.id3 import bulk_ops as bo
+from backtrack.id3 import tag_formats as tf
+from backtrack.id3 import tag_writer as tw
 
 
 def _mp3(path: str, *, track: str | None = None, disc: str | None = None,
@@ -399,6 +402,55 @@ class ApplyFrameWritesTest(_Fixtures):
         self.assertEqual(str(tags['TSOA'].text[0]), 'Album, The')
 
 
+@needs_ffmpeg
+class FrameWritesEveryFormatTest(unittest.TestCase):
+    """A write named by its ID3 frame lands wherever the file keeps that
+    field: the sort orders and the plain text fields have a home in all three
+    kinds, so none of this is MP3-only any more."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_sort_order_lands_in_every_kind(self):
+        for ext, key in (('mp3', 'TSOP'), ('flac', 'ARTISTSORT'), ('m4a', 'soar')):
+            path = make_audio(self.tmp, ext, name=ext)
+            with self.subTest(ext=ext):
+                applied = bo.apply_frame_writes({path: [('TSOP', 'Duran Duran')]}, [])
+                self.assertEqual(applied.written, 1)
+                tags, _ = tf.open_tags(path)
+                self.assertEqual(tf.texts(tags, 'Performer Sort Order'), ['Duran Duran'])
+                self.assertIn(key, [k for k, _v in tf.kv_items(tags)])
+
+    def test_fill_blanks_holds_in_every_kind(self):
+        for ext in ('flac', 'm4a'):
+            path = make_audio(self.tmp, ext, name=ext)
+            with self.subTest(ext=ext):
+                bo.apply_frame_writes({path: [('TIT2', 'First')]}, [])
+                applied = bo.apply_frame_writes({path: [('TIT2', 'Second')]}, [], overwrite=False)
+                self.assertEqual((applied.written, applied.kept), (0, 1))
+                tags, _ = tf.open_tags(path)
+                self.assertEqual(tf.texts(tags, 'title'), ['First'])
+
+    def test_a_frame_with_no_home_here_is_left_for_the_mp3s(self):
+        flac = make_audio(self.tmp, 'flac')
+        mp3 = make_audio(self.tmp, 'mp3')
+        applied = bo.apply_frame_writes({flac: [('TXXX:MOOD OF THE DAY', 'brisk')]}, [])
+        self.assertEqual((applied.written, applied.kept), (0, 1))
+        applied = bo.apply_frame_writes({mp3: [('TXXX:MOOD OF THE DAY', 'brisk')]}, [])
+        self.assertEqual(applied.written, 1)
+
+    def test_a_write_can_be_taken_back_on_any_kind(self):
+        for ext in ('flac', 'm4a'):
+            path = make_audio(self.tmp, ext, name=ext)
+            with self.subTest(ext=ext):
+                bo.apply_frame_writes({path: [('TIT2', 'Before')]}, [])
+                bo.apply_frame_writes({path: [('TIT2', 'After')]}, [])
+                tw.undo(tw.history()[0])
+                tags, _ = tf.open_tags(path)
+                self.assertEqual(tf.texts(tags, 'title'), ['Before'])
+
+
 class DeriveTest(_Fixtures):
     def test_derives_a_title_from_the_file_name(self):
         path = _mp3(os.path.join(self.tmp, "01 - Hungry Like the Wolf.mp3"))
@@ -453,3 +505,37 @@ class DeriveTest(_Fixtures):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StoppedRunTest(unittest.TestCase):
+    """Esc part-way through a write: what it wrote stands, the rest is left
+    alone, and the summary says so rather than claiming the lot."""
+
+    def setUp(self):
+        from backbone import ui
+        ui._stopping.update(asked=False, listening=False)
+        self.addCleanup(ui._stopping.update, asked=False, listening=False)
+
+    def test_a_stopped_run_writes_a_prefix_and_reports_it(self):
+        from backbone import ui
+        paths = [f"/m/{i}.mp3" for i in range(6)]
+        plan = bo.Plan(changes=[bo.Change(path=p, why="x") for p in paths])
+        written = []
+
+        def _write(change):
+            written.append(change.path)
+            if len(written) == 2:
+                ui._stopping['asked'] = True          # as if Esc had been pressed
+            return tw.WriteResult(written=['title'])
+
+        applied = bo.apply_changes(plan, [], _write, what="Set the title")
+        self.assertTrue(applied.stopped)
+        self.assertEqual(written, paths[:2])          # a prefix, nothing skipped
+        self.assertEqual(applied.written, 2)
+        self.assertIn("Stopped part-way", bo.summarise(applied, "Set the title on"))
+
+    def test_an_unstopped_run_says_nothing_about_stopping(self):
+        plan = bo.Plan(changes=[bo.Change(path="/m/a.mp3", why="x")])
+        applied = bo.apply_changes(plan, [], lambda c: tw.WriteResult(written=['title']))
+        self.assertFalse(applied.stopped)
+        self.assertNotIn("Stopped", bo.summarise(applied, "Set the title on"))

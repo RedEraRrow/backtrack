@@ -40,9 +40,10 @@ class TakeoverTest(unittest.TestCase):
         s = sess.PlaybackSession()
         s.mp, s.file_path = _MP(), "/m/a.flac"
         with mock.patch.object(sess.coreaudio, 'is_bluetooth', lambda d: False):
-            self.assertEqual(s.output_note(), "PCM · 44.1 kHz · 32-bit float · stereo")
+            self.assertEqual(s.output_note().forms, ("44.1 kHz · 32-bit float", "44.1 kHz"))
         with mock.patch.object(sess.coreaudio, 'is_bluetooth', lambda d: True):
-            self.assertEqual(s.output_note(), "PCM · 44.1 kHz · 32-bit float · stereo → Bluetooth")
+            self.assertEqual(s.output_note().forms, ("44.1 kHz · 32-bit float → Bluetooth", "44.1 kHz → Bluetooth",
+                                                     "44.1 kHz → BT", "44.1 kHz"))
         s.file_path = None
         self.assertEqual(s.output_note(), "")                                   # nothing playing
 

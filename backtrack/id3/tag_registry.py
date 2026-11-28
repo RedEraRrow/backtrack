@@ -15,6 +15,8 @@ UICategory = Literal[
     'year',
     'time',
     'fraction',          # X or X/Total (TRCK, TPOS, MVIN)
+    'number',            # a count on its own: a Vorbis TRACKTOTAL, or a number
+                         # whose total is a key of its own rather than beside it
     'duration',          # Milliseconds (TLEN, TDLY)
     'people',            # List of (role/instrument, person) tuples (TMCL, TIPL)
     'image',             # APIC - album art
@@ -121,7 +123,7 @@ TAG_REGISTRY: Dict[str, TagInfo] = {
     'TOWN': TagInfo('TOWN', ['File owner', 'Licensee'],
                     'TEXT', 'TEXT_UTF8', 'RIGHTS_LICENSE', 'text', True, TOWN),
     
-    'TRSN': TagInfo('TRSN', ['Internet radio station name'],
+    'TRSN': TagInfo('TRSN', ['Radio station', 'Internet radio station name'],
                     'TEXT', 'TEXT_UTF8', 'RIGHTS_LICENSE', 'text', False, TRSN),
     
     'TRSO': TagInfo('TRSO', ['Internet radio station owner'],

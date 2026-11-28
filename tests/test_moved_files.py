@@ -66,5 +66,21 @@ class QueueSkipsMovedTest(unittest.TestCase):
         self.assertEqual((s.queue, s.titles, s.index), (['/q/1.mp3', '/q/3.mp3'], ['1', '3'], 1))
 
 
+class SyncCheckTest(unittest.TestCase):
+    """The background sync's look at the disk: nothing to do when nothing changed."""
+    def test_only_added_removed_or_modified_files_count(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b = (os.path.join(root, n) for n in ('a.mp3', 'b.mp3'))
+            with open(a, 'wb') as f:
+                f.write(b'\xff\xfb\x90\x00' * 64)
+            library = [ml.get_metadata(a)]
+            self.assertEqual((ml._disk_changes(library, [root]), ml._stale(library)[0]), ((set(), []), []))
+
+            with open(b, 'wb') as f:
+                f.write(b'\xff\xfb\x90\x00' * 64)
+            os.utime(a, (1, 1))
+            self.assertEqual((ml._disk_changes(library, [root]), ml._stale(library)[0]), ((set(), [b]), library))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@ import mutagen
 from mutagen.flac import Picture
 from mutagen.id3 import ID3, ID3NoHeaderError
 import mutagen.id3
-from mutagen.mp4 import MP4, MP4FreeForm, MP4Tags
+from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm, MP4Tags
 from mutagen._vorbis import VComment
 
 from backbone.log import log
@@ -147,7 +147,7 @@ TAG_HOMES = {
     'album':         ('TALB', '\xa9alb', ('ALBUM',)),
     'genre':         ('TCON', '\xa9gen', ('GENRE',)),
     'composer':      ('TCOM', '\xa9wrt', ('COMPOSER',)),
-    'lyricist':      ('TEXT', '----:com.apple.iTunes:LYRICIST', ('LYRICIST',)),
+    'lyricist':      ('TEXT', '----:com.apple.iTunes:LYRICIST', ('LYRICIST', 'WRITER')),
     'year':          ('TDRC', '\xa9day', ('DATE', 'YEAR')),
     'release_date':  ('TDRL', '', ('RELEASEDATE',)),
     'work':          ('TIT3', '\xa9wrk', ('WORK',)),
@@ -166,6 +166,7 @@ TAG_HOMES = {
                               ('REPLAYGAIN_TRACK_GAIN',)),
     'replaygain_track_peak': ('TXXX:REPLAYGAIN_TRACK_PEAK', '----:com.apple.iTunes:replaygain_track_peak',
                               ('REPLAYGAIN_TRACK_PEAK',)),
+    'transcription': ('TXXX:TRANSCRIPTION', '----:com.apple.iTunes:TRANSCRIPTION', ('TRANSCRIPTION',)),
     'subtitle':      ('TIT3', '', ('SUBTITLE',)),
     'conductor':     ('TPE3', '', ('CONDUCTOR',)),
     'remixer':       ('TPE4', '', ('REMIXER',)),
@@ -178,6 +179,7 @@ TAG_HOMES = {
     'encoder':       ('TSSE', '\xa9too', ('ENCODER',)),
     'original_artist': ('TOPE', '', ('ORIGINALARTIST',)),
     'original_album':  ('TOAL', '', ('ORIGINALALBUM',)),
+    'radio_station':   ('TRSN', '', ('RADIOSTATION',)),
 }
 
 # Numbered fields → (ID3 frame, MP4 pair atom or (number atom, total atom),
@@ -191,6 +193,10 @@ PAIR_HOMES = {
 
 _KINDS = ('id3', 'mp4', 'vorbis')
 
+# The library's total field of each numbered pair ('total_tracks', …): in a
+# Vorbis comment each has a key of its own, so it is a count, not a fraction.
+TOTAL_FIELDS = frozenset(entry[4] for entry in PAIR_HOMES.values())
+
 
 def home(field: str, k: str):
     """Where `field` lives in kind `k`: an ID3 frame id, an MP4 atom, or the
@@ -203,9 +209,41 @@ def has_home(k: str, field: str) -> bool:
     return bool(home(field, k))
 
 
+def splits_pair(k: str, field: str) -> bool:
+    """Whether kind `k` keeps a numbered field's total in a key of its own
+    rather than alongside the number. True of every Vorbis comment, and of an
+    MP4 movement (two atoms); an ID3 frame and an MP4 `trkn` carry both, so
+    those are the only ones a fraction describes."""
+    where = home(field, k)
+    return bool(where) and (k == 'vorbis' or isinstance(where, tuple))
+
+
 def field_of_frame(frame_id: str) -> str | None:
     """The field an ID3 frame holds (e.g. 'TSOP' → 'Performer Sort Order')."""
-    return next((f for f, h in TAG_HOMES.items() if h[0] == frame_id), None)
+    return field_of_key('id3', frame_id)
+
+
+def field_of_key(k: str, key: str) -> str | None:
+    """The field a raw key of kind `k` holds ('ARTISTSORT' → 'Performer Sort
+    Order', 'soar' the same), or None for one the table doesn't know. The
+    inverse of home(), so the mapping between a field and where it lives is
+    stated once — here, in both directions."""
+    for f in (*TAG_HOMES, *PAIR_HOMES):
+        where = home(f, k)
+        if not where:
+            continue
+        if k == 'vorbis':
+            if key.upper() in (w.upper() for w in where):
+                return f
+        elif key in (where if isinstance(where, tuple) else (where,)):
+            return f
+    if k == 'vorbis':
+        # A Vorbis file keeps a pair's total in a key of its own, so that key
+        # names the library's total field rather than the pair.
+        for f, entry in PAIR_HOMES.items():
+            if key.upper() in (t.upper() for t in entry[3]):
+                return entry[4]
+    return None
 
 
 def _text_of(value) -> str:
@@ -379,6 +417,12 @@ def set_compilation(tags, on: bool) -> None:
 # Vorbis PERFORMER values often carry the role: "Name (role)".
 _PERFORMER_ROLE = re.compile(r'^(.*?)\s*\(([^()]*)\)\s*$')
 
+# Vorbis keeps a credit's role in the key, one key per role, where ID3 keeps
+# (role, name) pairs in one frame. PERFORMER is the exception: it carries its
+# role in brackets after the name. Read and written through this one map.
+_VORBIS_CREDITS = {'CONDUCTOR': 'conductor', 'ARRANGER': 'arranger', 'PRODUCER': 'producer'}
+CREDIT_KEYS = ('PERFORMER', *_VORBIS_CREDITS)
+
 
 def credits(tags) -> list[list[str]]:
     """The performers and other people credited, as [name, role] pairs:
@@ -397,9 +441,39 @@ def credits(tags) -> list[list[str]]:
             name, role = (m.group(1), m.group(2)) if m else (value, '')
             if name.strip():
                 out.append([name.strip(), role.strip()])
-        for key, role in (('CONDUCTOR', 'conductor'), ('ARRANGER', 'arranger')):
+        for key, role in _VORBIS_CREDITS.items():
             out += [[v.strip(), role] for v in tags.get(key) or [] if v.strip()]
     return out
+
+
+def set_credits(tags, people: list) -> bool:
+    """`people` ([name, role] pairs) as the only credits in `tags`: the write
+    side of credits(), so where a credit lives is said in one place. False for
+    MP4, whose atoms are flat strings with nowhere to keep the pair."""
+    k = tags_kind(tags)
+    if k == 'id3':
+        for frame_id in ('TMCL', 'TIPL'):
+            tags.delall(frame_id)
+        if people:
+            tags.add(mutagen.id3.TMCL(encoding=3,
+                                      people=[[role or 'performer', name] for name, role in people]))
+        return True
+    if k == 'vorbis':
+        for key in CREDIT_KEYS:
+            if key in tags:
+                del tags[key]
+        named = {role: key for key, role in _VORBIS_CREDITS.items()}
+        rest = []
+        for name, role in people:
+            key = named.get(role.strip().lower())
+            if key:
+                tags[key] = [*(tags.get(key) or []), name]
+            else:
+                rest.append(f"{name} ({role})" if role else name)
+        if rest:
+            tags['PERFORMER'] = rest
+        return True
+    return False
 
 
 # --- every tag as key and values (the per-file editor for MP4 and Vorbis) --------
@@ -461,14 +535,14 @@ def label_for(k: str, key: str) -> str:
     'Album artist'); '' for a key the table doesn't know."""
     if key.upper() in ('CPIL', 'COMPILATION'):
         return 'Compilation'
-    for f in (*TAG_HOMES, *PAIR_HOMES):
-        where = home(f, k)
-        names = [w.upper() for w in where] if k == 'vorbis' else (where if isinstance(where, tuple) else (where,))
-        if key.upper() in names if k == 'vorbis' else key in names:
-            if f in ('bpm', 'isrc'):
-                return f.upper()
-            return f[0].upper() + f[1:].replace('_', ' ') if f[0].islower() else f
-    return ''
+    f = field_of_key(k, key)
+    if f is None:
+        return ''
+    if f in ('bpm', 'isrc'):
+        return f.upper()
+    if f.startswith('replaygain_'):
+        return 'ReplayGain' + f[len('replaygain'):].replace('_', ' ')
+    return f[0].upper() + f[1:].replace('_', ' ') if f[0].islower() else f
 
 
 def parse_gain(text) -> float | None:
@@ -525,6 +599,74 @@ def embedded_pictures(path: str) -> list:
     except (OSError, ValueError, mutagen.MutagenError):
         pass
     return []
+
+
+def picture_mime(data: bytes) -> str:
+    """An image's type from its first bytes, whichever kind of tag it is going
+    into; JPEG when nothing else matches."""
+    if data.startswith(b'\x89PNG'):
+        return 'image/png'
+    if data.startswith(b'GIF8'):
+        return 'image/gif'
+    if data.startswith(b'BM'):
+        return 'image/bmp'
+    if data.startswith(b'RIFF') and b'WEBP' in data[:12]:
+        return 'image/webp'
+    return 'image/jpeg'
+
+
+def set_picture(path: str, data: bytes | None, mime: str = '',
+                pic_type: int = 3, desc: str = '') -> bool:
+    """`data` as the file's only embedded picture, or every picture dropped
+    when it is None: the write side of embedded_pictures, so one module says
+    where a picture lives in each kind of tag. False when this kind can't hold
+    it — an MP4 `covr` takes JPEG and PNG alone."""
+    k = kind(path)
+    mime = mime or (picture_mime(data) if data else '')
+    if k == 'id3':
+        audio = load_id3(path)
+        audio.delall('APIC')
+        if data is not None:
+            audio.add(mutagen.id3.APIC(encoding=3, mime=mime, type=pic_type, desc=desc, data=data))
+        save_id3(audio, path)
+    elif k == 'mp4':
+        fmt = {'image/png': MP4Cover.FORMAT_PNG, 'image/jpeg': MP4Cover.FORMAT_JPEG}.get(mime)
+        if data is not None and fmt is None:
+            return False
+        audio = MP4(path)
+        if audio.tags is None:
+            audio.add_tags()
+        if data is None:
+            audio.tags.pop('covr', None)
+        else:
+            audio.tags['covr'] = [MP4Cover(data, imageformat=fmt)]
+        audio.save()
+    elif k == 'vorbis':
+        # FLAC keeps pictures in their own blocks; Ogg in METADATA_BLOCK_PICTURE.
+        f = mutagen.File(path)
+        if f is None:
+            raise ValueError("not a readable audio file")
+        pic = None
+        if data is not None:
+            pic = Picture()
+            pic.data, pic.mime, pic.type, pic.desc = data, mime, pic_type, desc
+        if hasattr(f, 'clear_pictures'):
+            f.clear_pictures()
+            if pic is not None:
+                f.add_picture(pic)
+        else:
+            if f.tags is None:
+                f.add_tags()
+            for key in _PICTURE_KEYS:
+                for cased in (key.upper(), key):
+                    if cased in f.tags:
+                        del f.tags[cased]
+            if pic is not None:
+                f.tags['METADATA_BLOCK_PICTURE'] = [base64.b64encode(pic.write()).decode('ascii')]
+        f.save()
+    else:
+        return False
+    return True
 
 
 def embedded_cover(path: str, preferred_desc: str | None = None,

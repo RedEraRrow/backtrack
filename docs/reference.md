@@ -16,7 +16,7 @@ and has a tag editor (ID3, MP4 and Vorbis comments) with bulk operations for who
 
 **Library & browsing**
 - Browse by **artist**, **album**, **genre** and more, with an A-Z letter index for large collections.
-- Track rows show a featured-artist marker and cached durations, with disc and work separators.
+- Track rows show a featured-artist marker, with disc and work separators; a track's length, and a disc's or work's, is in the preview beside the list.
 - A background sync keeps the library fresh: it re-scans on an interval and reconciles against the
   filesystem, picking up adds, deletes, renames and moves made outside the app.
 
@@ -36,7 +36,7 @@ and has a tag editor (ID3, MP4 and Vorbis comments) with bulk operations for who
 - Shows **synced (`SYLT`)** and **unsynced (`USLT`)** lyrics, and markdown dialogue scripts for
   spoken-word tracks. A lyric editor times un-timed lyrics as the track plays.
 
-**Tag editing (MP3, WAV, AIFF; other formats as plain key/value tags)**
+**Tag editing (MP3, WAV, AIFF, m4a, FLAC, Ogg, Opus)**
 - Edit every ID3 frame through a widget suited to its type: date/time with a **world-map timezone
   picker**, track/disc **fractions**, **people/credit lists**, a **star-rating** editor (`POPM`),
   a **graphic equaliser** (`EQU2`) and **dB gain** meter (`RVA2`), **numeric spinners**, and
@@ -55,6 +55,8 @@ and has a tag editor (ID3, MP4 and Vorbis comments) with bulk operations for who
 - Cut the start or end off an MP3 losslessly, one track at a time (`t` in the tag editor) or
   across an album (bulk *Trim tracks…*). The original is backed up and a trim can be undone.
 - Measure loudness and set ReplayGain across a selection.
+- Make tracks again in another format beside them (FLAC, ALAC, WAV, AIFF, MP3 V0 or 320, AAC 256, Opus,
+  Ogg Vorbis), tags, cover and synced lyrics carried across; it runs in the background, in Activity.
 
 **History & settings**
 - Listening history with relative timestamps, and a sectioned settings screen.
@@ -322,7 +324,14 @@ beside the track first, only the lyrics in the tags, or synced lyrics only (neve
 over the track).
 To time or fix them, open the track's tag editor and choose the **Lyrics** row, which appears when
 the track has lyrics or a transcript (and Settings → Lyrics editor is on). The lyric editor taps in
-timings as the track plays, adds Music by / Words by credits (`c`), and for spoken-word tracks
+timings as the track plays (`t`): tap sync starts at the first line without a timing, playing from
+where the line before it ends (or starts), or at the first line when every line has one. Space stamps
+the line; `←` `→` seek 5 s and `,` `.` 1 s; `^B` goes back a line to tap it again and `^N` skips one;
+`p` or `^P` pauses. Lines not yet tapped are kept when you save part way and come back untimed next
+time. `z` clears the timing of the marked lines (or the one under the cursor) and `Z` clears every
+line's, after a confirm; `u` undoes either. Lines may overlap: in the player the next one takes over as it
+starts (with the usual run-up) and the one before goes dim. It also shifts every line earlier or later by an amount you type in seconds
+(`o`: `1.5` later, `-0.3` earlier, never before 0:00; `u` undoes it), adds Music by / Words by credits (`c`), and for spoken-word tracks
 checks the script against the transcript (`V`). A `SYLT` or `USLT` tag's actions import lyrics from
 an `.lrc`, a subtitle file (`.srt`, `.vtt`, `.ass`, `.ssa`), a Whisper or WhisperX `.json` or a `.txt`
 (timed lines into `SYLT`, words alone into `USLT`), and export them as `.lrc`, `.srt`, `.vtt`,
@@ -334,9 +343,18 @@ track's file beside it, and *Export lyrics to files* writes one beside each trac
 `backtrack lyrics fetch` finds lyrics on [LRCLIB](https://lrclib.net), the open lyrics database, and
 writes them into each track's tags: synced where LRCLIB has them, else plain. It matches by title,
 artist, album and length (within two seconds), then by title and main artist, so tag the track
-first. A track that has lyrics already is left alone (`--force` replaces them); `--album`,
-`--artist` or `--genre` pick tracks from the library, e.g. `backtrack lyrics fetch --album "Night Blooms"`.
+first. A track that has lyrics already is left alone (`--force` replaces them); `--library` picks
+every track in a music directory, and `--album`, `--artist` or `--genre` pick tracks from the library
+(within that directory, when `--library` is given too), e.g. `backtrack lyrics fetch --library ~/Music`
+or `backtrack lyrics fetch --album "Night Blooms"`.
 An MP3, WAV or AIFF gets `SYLT` (or `USLT`); any other file its lyrics tag, synced lines as LRC.
+A track whose lookup fails (LRCLIB down or timing out) is tried again after the rest, three times in
+all; those still failing are kept in `~/.config/backtrack/lyrics_failed.log`, which Activity lists
+until each comes right on a later fetch or you clear it there with `x`.
+In the bulk editor, Automation → *Fetch lyrics online…* does the same for the tracks open, in the
+background (Activity follows it). When it picks wrong (lyrics mistimed, or a different version's),
+`L` in a track's tag editor lists every candidate, synced ones of the track's length first, each
+previewed with its timings; the one picked replaces the track's lyrics.
 
 ### Metadata editing
 
@@ -355,7 +373,14 @@ operations (add, set, rename, delete) and an **Automation…** menu:
   disc, or appending one, and fix the totals.
 - **Remove single-disc numbering**: drop `1/1` disc numbers.
 - **Strip stale length tags**: remove stale `TLEN` and non-zero `TDLY` frames.
-- **Trim tracks…** and **Measure loudness / set ReplayGain…** (need ffmpeg).
+- **Import lyrics from files**, **Export lyrics to files…** and **Fetch lyrics online…** (from LRCLIB:
+  if some tracks have lyrics already, it asks whether to replace theirs too).
+- **Trim tracks…**, **Measure loudness / set ReplayGain…** and **Convert to another format…** (need ffmpeg).
+  Convert makes each track again beside it in the format picked (only those this ffmpeg can make are
+  offered), copying its tags, cover and lyrics the new format's way; one already there is left alone,
+  and the originals are never touched. It says when the sources are lossy (a lossless copy of a lossy
+  file is only bigger). It runs in the background: Activity follows it, keeps each file's outcome, and
+  `x` there stops it after the files it's on.
 - **Set picture type**: retype embedded art (for example to front cover) without touching the image.
 - **Copy from first track**.
 
@@ -421,6 +446,7 @@ from the same command definitions, so they always agree.
 | `session` | `list` `status` `pause` `next` `prev` `stop` `seek` `volume` |
 | `lyrics` | `show` `import` `export` `verify` |
 | `trim` | `detect` `cut` `list` `restore` |
+| `convert` | `--to flac`, `alac`, `wav`, `aiff`, `mp3-v0`, `mp3-320`, `aac-256`, `opus-160`, `vorbis-q6` |
 | `feed` | `add` `list` `remove` `sync` `fetch` |
 | `history` | `list` `clear` |
 | `config` | `list` `get` `set` |
@@ -549,7 +575,12 @@ Settings are managed in-app under **Settings**, in seven sections:
   colours back when the app closes; in a terminal that can't take them, they colour the app on
   the terminal's own background instead. Album art is Terminal with its accents taken from the
   playing track's cover. Picking one in the list shows it at once.
-- **Library**: music directories, the activity centre, skipping hidden files, the Browse menu.
+- **Library**: music directories, skipping hidden files, and **Activity**: every long job, running or
+  recent (the library sync, conversions, trims, loudness, bulk writes, lyrics lookups), with how far it
+  has got; `↵` on one shows each file's outcome, and `x` stops one that can stop. Above them, while
+  any are left, *Lyrics lookups that failed* lists the tracks a lyrics fetch couldn't reach LRCLIB
+  for (`x` clears it). The status bar's pulsing
+  `●` opens it too.
 - **Sorting**: the sort order, whether to use sort-order tags, and ignored leading words.
 - **Editors**: metadata editor, lyrics editor, plain-text editing, tag name preferences, the separator in sort names.
 - **Diagnostics**: the diagnostics log, which writes `~/.config/backtrack/backtrack.log`.
@@ -566,10 +597,12 @@ file.
 - **Audio:** MP3, WAV, AIFF, M4A/M4B/MP4/M4P, FLAC, Ogg Vorbis (`.ogg`/`.oga`), Opus and AAC.
   Raw `.aac` plays but can't be tagged.
 - **Tags:** ID3v2 (MP3, and the ID3 chunk in WAV/AIFF), MP4 atoms and Vorbis comments
-  (FLAC/Ogg/Opus). The single-track editor edits ID3 frame by frame; MP4 and Vorbis files open in
-  it as key/value tags. In bulk, derive, rename files, album art, renumber, reflow, remove
-  single-disc numbering and ReplayGain write every format; the frame operations, assign and sort
-  orders are ID3 only. Trimming is MP3 only.
+  (FLAC/Ogg/Opus). The single-track editor opens all three: each tag is named and categorised the
+  same way whatever it sits in, and edited through the same widget. Renaming a frame, the
+  structured editors, importing lyrics and the picture type and description are ID3's own, so they
+  are offered only where they mean something. In bulk, derive, rename files, album art, renumber,
+  reflow, remove single-disc numbering, ReplayGain, assign and sort orders write every format that
+  has a home for the field; the frame operations are ID3 only. Trimming is MP3 only.
 - **Lyrics:** `USLT` (unsynced) and `SYLT` (synced); MP4 `©lyr` and Vorbis `LYRICS` are shown too,
   timed when they hold LRC text.
 - **Album art:** embedded ID3 `APIC`, MP4 `covr` (JPEG/PNG) and FLAC/Ogg pictures, drawn in the

@@ -15,6 +15,8 @@ This module imports nothing, so anything may import it.
 """
 from __future__ import annotations
 
+import os
+
 # --- playback session (mpv) -------------------------------------------------
 
 # How long to wait for mpv to say how long a track is, when its tags didn't.
@@ -154,6 +156,9 @@ LYRIC_AIR_THRESHOLD_S = 2.0
 # then sits on screen through a two-second silence looking like it has already been
 # spoken. A short fixed anticipation reads as punctual either side of it.
 LYRIC_LEAD_IN_S = 0.35
+# Song lyrics in the player: how far the lines before and after the one sung
+# are set in from it.
+LYRIC_NEIGHBOUR_INDENT = 2
 # The playback clock (session.elapsed) runs on its own between mpv's uneven
 # readings: each new reading pulls it this fraction of the way
 # to agreeing, and one this far out is a jump (a seek, a stall) taken at once.
@@ -225,3 +230,11 @@ CHAPTER_LENGTH_TOLERANCE_S = 0.5
 LIBRARY_SYNC_INTERVAL_S = 30
 # How long to wait for a podcast feed or an enclosure before giving up.
 FEED_FETCH_TIMEOUT_S = 30.0
+# How long one LRCLIB request may take before it counts as failed (it's asked
+# again after a server error, so a lookup can take a few of these).
+LYRICS_FETCH_TIMEOUT_S = 10.0
+# Tries each track gets in a lyrics fetch: one that fails goes to the back of
+# the queue for another, and after the last it's kept in the failure log.
+LYRICS_FETCH_TRIES = 3
+# Re-encoding: how many files ffmpeg works on at once.
+CONVERT_AT_ONCE = max(1, min(4, (os.cpu_count() or 2) // 2))

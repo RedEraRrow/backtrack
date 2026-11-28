@@ -531,6 +531,9 @@ def _idle_view(woken, own_tab: bool = False):
                 _relaid()
             pc.render_status_bar()
             key = get_key_non_blocking() or ''
+            if key.startswith('MOUSE_CLICK:') and nav.tab_for(key) is None:
+                _b, row, col = (int(n) for n in key.split(':')[1:4])
+                key = player_ui.hint_click_key(row, col) or ''      # a clicked hint: its key
             if key and player_ui.arrange_key(key):     # arranging the panels: its keys first
                 last_sig = None
                 continue

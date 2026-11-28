@@ -77,7 +77,13 @@ def handover(start: float, end: float, next_start: float, keep_whole: bool,
     screen dimmed and never gives up more than half of itself. A direction
     (`keep_whole`) gives up nothing: it is short, it is what's being read, and the
     line after it needs no run-up. Never earlier than `floor`.
+
+    Lines may overlap (the next sung before this one is over): this beat then
+    counts as ending where the next starts, so the next takes over with the
+    same run-up as any other and this one goes dim early, rather than holding
+    on until its own end.
     """
+    end = min(end, next_start)
     earliest = end if keep_whole else end - min(lead, (end - start) / 2)
     earliest = max(earliest, start, floor)
     return max(floor, min(next_start, max(earliest, next_start - lead)))
@@ -96,6 +102,8 @@ def _tile(beats: list[Beat], duration: float, lead: float = tune.LYRIC_LEAD_IN_S
     if not beats:
         return []
     beats = sorted(beats, key=lambda b: (b.start, b.end))
+    if beats[0].start > 0:                          # waiting for the first: an empty line until its run-up
+        beats = [Beat(start=0.0, end=beats[0].start, kind=SILENCE)] + beats
 
     bounds = [0.0]                                  # the track starts somewhere
     for i, b in enumerate(beats[:-1]):
@@ -300,7 +308,8 @@ def frame(timeline: Timeline, elapsed: float, geom: Geometry) -> list[str]:
     # room for it beside a readable line.
     pad = geom.width - 2
     spk_w = max(12, min(pad // 3, 26)) if timeline.has_speakers and pad >= 40 else 0
-    txt_w = max(1, pad - spk_w - 5) if spk_w else max(1, pad - 3)
+    txt_w = max(1, pad - spk_w - 5) if spk_w else max(1, pad - tune.LYRIC_NEIGHBOUR_INDENT)
+    indent = ' ' * tune.LYRIC_NEIGHBOUR_INDENT
 
     shown = [i for i in (cur - 1, cur, cur + 1) if 0 <= i < len(timeline.beats)]
     body: list[str] = []
@@ -325,8 +334,11 @@ def frame(timeline: Timeline, elapsed: float, geom: Geometry) -> list[str]:
         for r in range(rows):
             lhs = left[r] if r < len(left) else ''
             rhs = right[r] if r < len(right) else ''
+            if not spk_w:                  # song lyrics: the line sung, the ones either side set in a little
+                body.append(rhs if active else indent + rhs)
+                continue
             bar = f"{C.FRAME}│{C.RESET}" if right else ' '
-            gutter = ' ' * max(1, spk_w + 2 - ui.visual_len(lhs)) if spk_w else ''
+            gutter = ' ' * max(1, spk_w + 2 - ui.visual_len(lhs))
             body.append(f"{lhs}{gutter}{bar} {rhs}")
         body.append('')
     if geom.centre is not None:

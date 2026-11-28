@@ -19,7 +19,7 @@ Esc goes back (to the tag editor from the line list); q quits the app.
 Review walkthroughs (walk each item so it gets fixed without scrolling; Tab/⇧tab
 step next/prev, recomputed live so fixed items drop out, Esc leaves, save (s) and
 re-enter later to resume on whatever is outstanding):
-  R  issues:     MD mismatches, then word-timing errors, then overlaps
+  R  issues:     MD mismatches, then word-timing errors
   D  directions: uncategorised stage directions (x), then untimed ones (e / t)
   L  long lines: over-long spoken lines; / splits at the best semantic break
 
@@ -160,6 +160,30 @@ class _Session(_KeyHandlers):
         self.play_until = float('inf') if dur is None else time.time() + dur
         self.play_pos   = start_s
 
+    def tap_lead(self, i: int) -> float:
+        """Where tap sync plays from to tap line `i`: where the line before it
+        ends (else starts), or the top of the track; never after line `i`'s
+        own start, which an overlapping line before it can end beyond."""
+        prev = self.segs[i - 1] if 0 < i <= len(self.segs) else {}
+        lead = float((prev.get("end") if prev.get("end") is not None else prev.get("start")) or 0.0)
+        own = self.segs[i].get("start") if i < len(self.segs) else None
+        return min(lead, own) if own is not None else lead
+
+    def tap_begin(self) -> None:
+        """Into tap sync at the earliest untimed line (credits aside), else the
+        first, playing from its lead (tap_lead)."""
+        self.cursor = next((i for i, seg in enumerate(self.segs)
+                            if seg.get("start") is None and seg.get("kind") != "credit"), 0)
+        self.mode = TAP
+        self.do_preview(self.tap_lead(self.cursor))
+
+    def tap_seek(self, delta: float) -> None:
+        """Tap sync's audio moved `delta` seconds, playing or paused."""
+        pos = max(0.0, self.play_pos + delta)
+        if getattr(self, "total_s", 0): pos = min(pos, self.total_s)
+        if self.playing: self.do_preview(pos)
+        else: self.play_pos = pos
+
     def do_stop(self) -> None:
         """Pause playback and clear the playing flag."""
         if self.mp and self.mp.is_playing(): self.mp.pause()
@@ -235,7 +259,7 @@ class _Session(_KeyHandlers):
                     f"Tab and ⇧Tab move between them, Esc leaves.")
                 return
         _none = {'dirs': "stage directions need categorising or timing",
-                 'long': "lines are too long"}.get(program, "MD mismatches, word or overlap errors")
+                 'long': "lines are too long"}.get(program, "MD mismatches or word timing errors")
         ui.show_status(f"Nothing to review: no {_none}.")
 
     def _review_advance(self, direction: int) -> None:
@@ -362,8 +386,8 @@ class _Session(_KeyHandlers):
         elif op[0] == 'tap':
             idx, old_start, old_prev_end = op[1], op[2], op[3]
             self.segs[idx]["start"] = old_start
-            if idx > 0 and old_prev_end is None:
-                self.segs[idx - 1]["end"] = None
+            if idx > 0:
+                self.segs[idx - 1]["end"] = old_prev_end
             self.cursor = idx
         elif op[0] == 'snapshot':
             self.segs[:] = op[1]
@@ -391,7 +415,6 @@ class _Session(_KeyHandlers):
             self.dirty = False; self.undo_stack.clear()
             return
         else:
-            from backtrack.lyrics.formats import save_sylt_entries
             entries = []
             for s in self.segs:
                 if s.get('start') is None:
@@ -408,7 +431,7 @@ class _Session(_KeyHandlers):
                     _txt = f"*({_txt})*" if _txt else ""
                     if not _txt: continue
                 entries.append((_txt, max(0, int((s['start'] or 0) * 1000))))
-            save_sylt_entries(self.aux['mp3'], entries, desc=self.aux.get('desc', ''), lang=self.aux.get('lang', 'eng'))
+            self._save_tags(entries, [s for s in self.segs if s.get('start') is None and s.get('kind') != 'credit'])
         changed: set[int] = set()
         for op in self.undo_stack:
             if   op[0] == 'seg':      changed.update(op[1])
@@ -419,6 +442,26 @@ class _Session(_KeyHandlers):
             elif op[0] == 'tap':      changed.add(op[1])
         ui.show_status(f"Saved, {len(changed)} line{'s' if len(changed) != 1 else ''} changed.")
         self.dirty = False; self.undo_stack.clear()
+
+    def _save_tags(self, entries: list, untimed: list) -> None:
+        """A SYLT or USLT track's lyrics saved: the timed lines into its SYLT
+        frame (none timed: that frame removed). While any line is untimed,
+        every line's words go into the USLT too, so the ones not yet tapped
+        are still there next time (sync_doc._among_lines puts them back)."""
+        from backtrack.id3.tag_handler import load_id3, save_id3
+        from backtrack.lyrics import files as lyric_files
+        from backtrack.lyrics.formats import save_sylt_entries
+        mp3, desc, lang = self.aux['mp3'], self.aux.get('desc', ''), self.aux.get('lang', 'eng')
+        if untimed:
+            texts = [f"*({s['text'].strip()})*" if s.get('kind') in ('stage_dir', 'dead_air') and s.get('text', '').strip()
+                     else s.get('text', '').strip() for s in self.segs if s.get('kind') != 'credit']
+            lyric_files.write_rows(mp3, [(t, None) for t in texts if t], into='USLT')
+        if entries:
+            save_sylt_entries(mp3, entries, desc=desc, lang=lang)
+            return
+        audio = load_id3(mp3)
+        audio.delall(f"SYLT:{desc}:{lang}")
+        save_id3(audio, mp3)
 
     def do_commit(self) -> bool:
         """Write the timings back to the transcript (+ .srt) in the schema it
@@ -732,16 +775,21 @@ class _Session(_KeyHandlers):
                 pos = self.mp.position()
                 if abs(pos - self.play_pos) > 0.05:
                     self.play_pos = pos; self.need_redraw = True
-                # auto-scroll cursor in SEG/WORD/TAP (never in AUDITION: the
-                # boundary being auditioned must stay put while it plays)
-                if self.mode in (SEG, WORD, TAP):
-                    scroll_items = self.segs if self.mode in (SEG, TAP) else self.cur_words()
+                # auto-scroll cursor in SEG/WORD, to the last timed line the
+                # audio has reached (an untimed one is never reached, only
+                # passed over). Never in TAP, where the cursor is the line the
+                # next tap stamps and moves only by tapping, nor in AUDITION:
+                # the boundary being auditioned must stay put while it plays.
+                if self.mode in (SEG, WORD):
+                    scroll_items = self.segs if self.mode == SEG else self.cur_words()
                     new_cur = self.cursor
                     for i in range(self.cursor + 1, len(scroll_items)):
-                        if (scroll_items[i].get("start") or 0.0) <= self.play_pos:
-                            new_cur = i
-                        else:
+                        start = scroll_items[i].get("start")
+                        if start is None:
+                            continue
+                        if start > self.play_pos:
                             break
+                        new_cur = i
                     if new_cur != self.cursor:
                         self.cursor = new_cur; self.need_redraw = True
 

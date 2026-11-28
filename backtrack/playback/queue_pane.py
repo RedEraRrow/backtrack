@@ -225,7 +225,7 @@ def _build_queue_lines(max_w: int, max_rows: int) -> list[str]:
     focus = cursor if cursor is not None else current
     if focus in visible and widths and ui.visual_len(cells[visible.index(focus)][0]) > widths[0] > 0:
         row = cells[visible.index(focus)]
-        row[0] = ui.marquee(row[0], widths[0], time.monotonic())
+        row[0] = ui.marquee_at('queue.row', row[0], widths[0])
         _scrolled[0] = True
     for i, row in zip(visible, cells):
         kind = 'prev' if current is not None and i < current else 'current' if i == current else 'next'

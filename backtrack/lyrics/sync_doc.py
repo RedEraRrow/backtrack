@@ -1,7 +1,7 @@
 """The lyrics editor's document: finding and loading a track's timed lyrics, the
 working copy (.sync.json) that keeps segment ids, and the per-segment checks the review phases use."""
 from __future__ import annotations
-from backtrack.id3.tag_formats import load_id3
+from backtrack.id3.tag_formats import kind as tag_kind, load_id3, open_tags, texts
 import os, json
 from backtrack import tuning as tune
 from mutagen.id3 import ID3NoHeaderError
@@ -115,26 +115,17 @@ def _make_stage_dir(text: str, start: float | None = None, end: float | None = N
 # stopping/saving/re-entering simply resumes on whatever is still outstanding.
 # Three programs: 'issues' (R), 'dirs' (D) and 'long' (L).
 _REVIEW_PROGRAMS = {
-    'issues': ('md', 'words', 'overlaps'),
+    'issues': ('md', 'words'),
     'dirs':   ('uncat', 'untimed'),
     'long':   ('long',),
 }
 
 
 _REVIEW_PHASE_NAME = {
-    'md': 'MD mismatches', 'words': 'word timings', 'overlaps': 'overlaps',
+    'md': 'MD mismatches', 'words': 'word timings',
     'uncat': 'uncategorised directions', 'untimed': 'untimed directions',
     'long': 'long lines',
 }
-
-
-def _seg_overlap(segs: list, si: int) -> bool:
-    """The seg starts before the previous one ends (the ! overlap flag)."""
-    if si <= 0:
-        return False
-    s = segs[si].get('start')
-    pe = segs[si - 1].get('end')
-    return s is not None and pe is not None and s < pe
 
 
 def _seg_word_timing_error(seg: dict) -> bool:
@@ -212,8 +203,6 @@ def _review_phase_issues(segs: list, phase: str, md_quality: dict | None) -> lis
         return [si for si in range(n) if _seg_md_error(si, md_quality)]
     if phase == 'words':
         return [si for si in range(n) if _seg_word_timing_error(segs[si])]
-    if phase == 'overlaps':
-        return [si for si in range(n) if _seg_overlap(segs, si)]
     if phase == 'uncat':
         return [si for si in range(n) if _seg_uncategorised(segs[si])]
     if phase == 'untimed':
@@ -240,17 +229,42 @@ def _rebuild_srt(segs: list) -> str:
     return "\n".join(blocks)
 
 
-def find_lyrics(mp3_path: str) -> str | None:
-    """Return source key if any lyrics data exists, else None."""
-    if _find_transcript(mp3_path):
+def find_lyrics(path: str) -> str | None:
+    """Return source key if any lyrics data exists, else None. Timed lines are
+    an ID3 frame (SYLT) and only an MP3, WAV or AIFF can hold them; the words
+    alone live wherever tag_formats keeps the 'lyrics' field, so a FLAC's or an
+    m4a's are found too."""
+    if _find_transcript(path):
         return SOURCE_TRANSCRIPT
     try:
-        audio = load_id3(mp3_path)
-        if audio.getall('SYLT'): return SOURCE_SYLT
-        if audio.getall('USLT'): return SOURCE_USLT
-    except (OSError, ID3NoHeaderError):
+        if tag_kind(path) == 'id3':
+            audio = load_id3(path)
+            if audio.getall('SYLT'): return SOURCE_SYLT
+            if audio.getall('USLT'): return SOURCE_USLT
+        else:
+            tags, _save = open_tags(path)
+            if any(str(v).strip() for v in texts(tags, 'lyrics')):
+                return SOURCE_USLT
+    except (OSError, ValueError, ID3NoHeaderError):
         pass
     return None
+
+
+def _among_lines(segs: list, texts: list, lines: list) -> list | None:
+    """The SYLT's segs (`texts`, as the frame has them) put back among the
+    USLT's `lines`, the lines it hasn't got untimed in their places: what a
+    save part way through tapping leaves (the editor keeps every line in the
+    USLT then). A timed line before an untimed one has no end. None unless
+    the USLT has more lines and holds every SYLT line, in order."""
+    out, k = [], 0
+    for line in lines:
+        if k < len(segs) and texts[k] == line:
+            out.append(segs[k]); k += 1
+        else:
+            if out and out[-1].get("start") is not None:
+                out[-1]["end"] = None
+            out.append({'text': line, 'start': None, 'end': None, 'words': []})
+    return out if k == len(segs) and len(out) > len(segs) else None
 
 
 def _load(mp3_path: str) -> tuple[list, str, dict] | None:
@@ -306,6 +320,10 @@ def _load(mp3_path: str) -> tuple[list, str, dict] | None:
                     seg['kind']     = 'stage_dir'
                     seg['_md_text'] = _m.group(1)  # stable reconciliation key
                 segs.append(seg)
+            uslt = audio.getall('USLT')
+            if uslt:
+                lines = [line.strip() for line in normalize_lyric_newlines(uslt[0].text).split('\n') if line.strip()]
+                segs = _among_lines(segs, [text.strip() for text, _ms in entries], lines) or segs
             # The frame edited: saving replaces just this one, so other SYLT
             # frames (other languages / descriptions) survive.
             return segs, SOURCE_SYLT, {'mp3': mp3_path, 'desc': sylt[0].desc, 'lang': sylt[0].lang}
@@ -328,6 +346,17 @@ def _shift_seg(seg: dict, delta: float) -> None:
     for w in seg.get("words", []):
         if w.get("start") is not None: w["start"] = round(w["start"] + delta, 3)
         if w.get("end")   is not None: w["end"]   = round(w["end"]   + delta, 3)
+
+
+def _seg_timed(seg: dict) -> bool:
+    """Whether a segment or any of its words has a time."""
+    return any(x.get(k) is not None for x in (seg, *seg.get("words", [])) for k in ("start", "end"))
+
+
+def _clear_seg_timing(seg: dict) -> None:
+    """A segment's start/end and all its word timings gone, in place."""
+    for x in (seg, *seg.get("words", [])):
+        x["start"] = x["end"] = None
 
 
 def _shift_word(word: dict, delta: float) -> None:

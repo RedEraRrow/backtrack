@@ -22,17 +22,25 @@ keys.define("library", "Library lists", [
 
 # Structured column layouts for browse lists (no string parsing: each Choice
 # carries explicit `cells`).
+# A track's length is in the preview, not the list: the row's width goes to its title.
 _TRACK_COLUMNS = [
-    prompt.Column(style='static-dim', align='right', gap=0),     # number (or a chapter's time): holds still
-    prompt.Column(style='primary', max_frac=0.5, scroll=True, gap=2),   # title (truncates; scrolls when highlighted)
+    prompt.Column(style='static-dim', align='right', gap=0),     # number: holds still
+    prompt.Column(style='primary', scroll=True, gap=2),          # title: weighted over the artist (scrolls when highlighted)
     prompt.Column(style='dynamic-dim', flex=True, align='left', priority=1),  # featured artist: drops first when narrow
-    prompt.Column(style='dynamic-dim', align='right', pin=True),  # duration (pinned right, kept)
+]
+
+# The chapter editor's rows: where each starts, its name, and how long it runs.
+_CHAPTER_COLUMNS = [
+    prompt.Column(style='static-dim', align='right', gap=0),     # start time: holds still
+    prompt.Column(style='primary', max_frac=0.5, scroll=True, gap=2),   # name (truncates; scrolls when highlighted)
+    prompt.Column(style='dynamic-dim', flex=True, align='left', priority=1),
+    prompt.Column(style='dynamic-dim', align='right', pin=True),  # length (pinned right, kept)
 ]
 
 
 _ALBUM_COLUMNS = [
-    prompt.Column(style='primary', flex=True),                   # album name
-    prompt.Column(style='dynamic-dim', flex=True, align='left'),  # album artist
+    prompt.Column(style='primary', flex=True),                   # album name: weighted over the artist
+    prompt.Column(style='dynamic-dim', flex=True, align='left', priority=1),  # album artist: drops when narrowest
 ]
 
 

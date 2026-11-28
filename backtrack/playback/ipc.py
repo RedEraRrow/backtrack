@@ -22,11 +22,17 @@ import socket
 import threading
 import time
 
-from backtrack.config import CONFIG_DIR
 from backtrack import tuning as tune
 from backbone.log import quietly
 
-SESSIONS_DIR = CONFIG_DIR / "sessions"
+
+def _sessions_dir():
+    """Where running sessions advertise themselves. Looked up when it's wanted
+    rather than snapshotted at import, as the queue file is: the tests move
+    CONFIG_DIR, and a snapshot would leave them driving whichever session is
+    really running — pausing, skipping and stopping someone's music."""
+    from backtrack.config import CONFIG_DIR
+    return CONFIG_DIR / "sessions"
 
 _BROADCAST_INTERVAL_S = tune.IPC_BROADCAST_INTERVAL_S
 _CONNECT_TIMEOUT_S = tune.IPC_CONNECT_TIMEOUT_S
@@ -71,11 +77,11 @@ def _iter_messages(sock: socket.socket):
 # ---------------------------------------------------------------------------
 
 def _socket_path(session_id: str) -> str:
-    return str(SESSIONS_DIR / f"{session_id}.sock")
+    return str(_sessions_dir() / f"{session_id}.sock")
 
 
 def _registry_path(session_id: str) -> str:
-    return str(SESSIONS_DIR / f"{session_id}.json")
+    return str(_sessions_dir() / f"{session_id}.json")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -115,7 +121,7 @@ def list_sessions() -> list[dict]:
     host has gone (stale after a crash), so the chooser only shows joinable ones.
     """
     try:
-        entries = sorted(SESSIONS_DIR.glob("*.json"))
+        entries = sorted(_sessions_dir().glob("*.json"))
     except OSError:
         return []
     live: list[dict] = []
@@ -135,7 +141,7 @@ def list_sessions() -> list[dict]:
 
 
 def _host_lock_path(session_id: str) -> str:
-    return str(SESSIONS_DIR / f"{session_id}.host.lock")
+    return str(_sessions_dir() / f"{session_id}.host.lock")
 
 
 def _cleanup(session_id: str) -> None:
@@ -183,7 +189,7 @@ class SessionServer:
 
     def start(self) -> None:
         """Bind the socket, write the registry, and spawn the accept/broadcast threads."""
-        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        _sessions_dir().mkdir(parents=True, exist_ok=True)
         try:
             os.remove(self.socket_path)          # clear any stale socket
         except OSError:

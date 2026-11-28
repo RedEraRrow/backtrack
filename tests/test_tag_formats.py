@@ -126,6 +126,10 @@ class FormatTest(unittest.TestCase):
             self.assertTrue(format_label(m).startswith(codec), ext)
         self.assertEqual(format_label({'format': 'FLAC', 'sample_rate': 96000, 'bit_depth': 24, 'channels': 2,
                                        'bitrate': 2304}), "FLAC 24/96 · stereo · 2304 kbps")
+        self.assertEqual(format_label({'format': 'FLAC', 'sample_rate': 96000, 'bit_depth': 24, 'channels': 2,
+                                       'bitrate': 2304}).forms[1:], ("FLAC 24/96 · stereo", "FLAC 24/96", "FLAC"))
+        self.assertEqual(format_label({'format': 'AAC', 'sample_rate': 44100, 'channels': 2, 'bitrate': 256}).forms,
+                         ("AAC 44.1 kHz · stereo · 256 kbps", "AAC 44.1 kHz · 256 kbps", "AAC 256 kbps", "AAC"))
         self.assertEqual(format_label({'format': 'Opus', 'channels': 1}), "Opus · mono")
         self.assertEqual(format_label({}), "")
 
@@ -172,6 +176,137 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(tf.embedded_cover(flac, preferred_desc='booklet'), b'booklet')
         self.assertEqual(tf.embedded_cover(flac, preferred_type=6), b'booklet')
         self.assertEqual(tf.embedded_cover(flac), self.png)
+
+
+class FieldOfKeyTest(unittest.TestCase):
+    """Where a field lives and which field a key holds are one mapping, read
+    both ways: field_of_key is home() inverted, for every kind."""
+
+    def test_every_home_maps_back_to_a_field_with_that_home(self):
+        for field in (*tf.TAG_HOMES, *tf.PAIR_HOMES):
+            for k in ('id3', 'mp4', 'vorbis'):
+                where = tf.home(field, k)
+                if not where:
+                    continue
+                keys = where if isinstance(where, tuple) else (where,)
+                for key in keys:
+                    with self.subTest(field=field, kind=k, key=key):
+                        back = tf.field_of_key(k, key)
+                        self.assertIsNotNone(back)
+                        # Two fields can share a home (work and subtitle are
+                        # both TIT3): the key maps back to one of them.
+                        self.assertEqual(tf.home(back, k), where)
+
+    def test_a_vorbis_key_is_found_whatever_its_case(self):
+        self.assertEqual(tf.field_of_key('vorbis', 'albumartist'), 'album_artist')
+        self.assertEqual(tf.field_of_key('vorbis', 'AlbumArtist'), 'album_artist')
+
+    def test_a_key_the_table_does_not_know_is_none(self):
+        self.assertIsNone(tf.field_of_key('vorbis', 'MUSICBRAINZ_ALBUMID'))
+        self.assertIsNone(tf.field_of_key('mp4', '----:com.apple.iTunes:NOPE'))
+
+
+@needs_ffmpeg
+class CreditsTest(unittest.TestCase):
+    """Credits written the same way for every kind that can keep them, and
+    read back by the same call: set_credits is the write side of credits()."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_they_go_in_and_come_back_out(self):
+        for ext in ('mp3', 'flac'):
+            path = make_audio(self.dir, ext, name=ext)
+            with self.subTest(ext=ext):
+                tags, save = tf.open_tags(path)
+                self.assertTrue(tf.set_credits(tags, [['Nile Rodgers', 'guitar'],
+                                                      ['Andy Hamilton', 'saxophone']]))
+                save()
+                tags, _ = tf.open_tags(path)
+                self.assertEqual(tf.credits(tags), [['Nile Rodgers', 'guitar'],
+                                                    ['Andy Hamilton', 'saxophone']])
+
+    def test_a_conductor_keeps_its_role_through_a_vorbis_file(self):
+        path = make_audio(self.dir, 'flac')
+        tags, save = tf.open_tags(path)
+        tf.set_credits(tags, [['Simon Rattle', 'conductor'], ['Jane Doe', 'arranger'],
+                              ['Nile Rodgers', 'guitar']])
+        save()
+        tags, _ = tf.open_tags(path)
+        self.assertEqual(sorted(tf.credits(tags)),
+                         sorted([['Simon Rattle', 'conductor'], ['Jane Doe', 'arranger'],
+                                 ['Nile Rodgers', 'guitar']]))
+
+    def test_writing_again_replaces_rather_than_piles_up(self):
+        path = make_audio(self.dir, 'flac')
+        tags, save = tf.open_tags(path)
+        tf.set_credits(tags, [['A', 'guitar']])
+        tf.set_credits(tags, [['B', 'bass']])
+        save()
+        tags, _ = tf.open_tags(path)
+        self.assertEqual(tf.credits(tags), [['B', 'bass']])
+
+    def test_an_mp4_has_nowhere_to_keep_them(self):
+        path = make_audio(self.dir, 'm4a')
+        tags, save = tf.open_tags(path)
+        self.assertFalse(tf.set_credits(tags, [['Nile Rodgers', 'guitar']]))
+
+
+@needs_ffmpeg
+class WritePictureTest(unittest.TestCase):
+    """A cover written the same way for every kind, and read back by the same
+    call: set_picture is the write side of embedded_pictures, so where a
+    picture lives in an ID3, an MP4 or a Vorbis comment is said in one place."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.png = png_bytes()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_a_cover_goes_in_and_comes_back_out_of_every_kind(self):
+        for ext in ('mp3', 'wav', 'aiff', 'm4a', 'flac', 'opus'):
+            path = make_audio(self.dir, ext, name=ext)
+            with self.subTest(ext=ext):
+                self.assertTrue(tf.set_picture(path, self.png, 'image/png'))
+                self.assertEqual(tf.embedded_cover(path), self.png)
+
+    def test_a_second_cover_replaces_the_first(self):
+        for ext in ('mp3', 'm4a', 'flac'):
+            path = make_audio(self.dir, ext, name=ext)
+            with self.subTest(ext=ext):
+                tf.set_picture(path, self.png, 'image/png')
+                other = png_bytes()[:-1] + b'\x00'            # a different PNG
+                tf.set_picture(path, other, 'image/png')
+                self.assertEqual(len(tf.embedded_pictures(path)), 1)
+
+    def test_none_takes_every_picture_away(self):
+        for ext in ('mp3', 'm4a', 'flac', 'opus'):
+            path = make_audio(self.dir, ext, name=ext)
+            with self.subTest(ext=ext):
+                tf.set_picture(path, self.png, 'image/png')
+                self.assertTrue(tf.set_picture(path, None))
+                self.assertEqual(tf.embedded_pictures(path), [])
+                self.assertIsNone(tf.embedded_cover(path))
+
+    def test_the_type_is_read_from_the_image_when_none_is_given(self):
+        self.assertEqual(tf.picture_mime(self.png), 'image/png')
+        self.assertEqual(tf.picture_mime(b'GIF89a'), 'image/gif')
+        self.assertEqual(tf.picture_mime(b'\xff\xd8\xff'), 'image/jpeg')
+        path = make_audio(self.dir, 'flac')
+        tf.set_picture(path, self.png)                        # no mime given
+        self.assertEqual(tf.embedded_pictures(path)[0][0], self.png)
+
+    def test_an_mp4_refuses_what_covr_cannot_hold(self):
+        path = make_audio(self.dir, 'm4a')
+        self.assertFalse(tf.set_picture(path, b'GIF89a' + b'x' * 20))
+        self.assertEqual(tf.embedded_pictures(path), [])
+
+    def test_a_file_with_nowhere_to_keep_one_says_so(self):
+        path = os.path.join(self.dir, 'notes.txt')
+        with open(path, 'w') as handle:
+            handle.write('no tags here')
+        self.assertFalse(tf.set_picture(path, self.png, 'image/png'))
 
 
 @needs_ffmpeg

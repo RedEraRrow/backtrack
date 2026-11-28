@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from mutagen.id3 import COMM, ID3, TCOM, TCOP, TEXT, TIPL, TPUB
+from mutagen.id3 import COMM, ID3, TCOM, TCOP, TDRC, TEXT, TIPL, TPUB
 
 from backtrack.playback import panels, player_ui
 
@@ -44,11 +44,16 @@ class PanelsTest(unittest.TestCase):
             lines = [ui.strip_ansi(l) for l in panels.notes_lines(a, 30, 10)]
         self.assertEqual(lines, ["Description", "A lemon.", "", "Recording", "Live, 2011."])
 
-    def test_info_names_the_copyright_and_label(self):
+    def test_info_names_the_copyright_not_the_label_and_has_no_headings(self):
+        a = self.tags()
+        a.add(TDRC(encoding=3, text=["2019-03-08T14:30"]))
         with mock.patch.object(panels, '_plays', return_value=(0, '')):
-            pairs = dict((k, v) for k, v in panels.info_pairs(self.tags(), '/nowhere.mp3') if k)
+            listed = panels.info_pairs(a, '/nowhere.mp3')
+        pairs = dict((k, v) for k, v in listed if k)
         self.assertEqual(pairs['Copyright'], "© 2015 Pozzitive")
-        self.assertEqual(pairs['Label'], "BBC")
+        self.assertEqual(pairs['Released'], "Friday 08 March 2019, 14:30")
+        self.assertNotIn('Label', pairs)
+        self.assertTrue(all(k is not None for k, _v in listed))
 
     def test_a_track_with_nothing_has_no_credits_notes_or_booklet(self):
         has = panels.has(ID3(), '/nowhere.mp3')

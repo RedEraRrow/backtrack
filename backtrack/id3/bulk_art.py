@@ -290,16 +290,10 @@ def set_album_art_op(paths: list, library: list, header) -> None:
             if scope == "down":
                 return below
             if scope == "count":
-                raw = prompt.text(f"How many tracks from here, up to {len(below)}:",
-                                  default=str(len(below)))
-                if raw is None:
+                n = prompt.number_field("How many tracks from here:", value=len(below),
+                                        minimum=1, maximum=len(below), unit="tracks")
+                if n is None:
                     return None
-                try:
-                    n = int(raw.strip())
-                except ValueError:
-                    ui.show_status("Not a number, so applied to this track only.")
-                    return [path]
-                n = max(1, min(n, len(below)))
                 return below[:n]
             return [path]
 

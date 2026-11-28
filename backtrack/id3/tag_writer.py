@@ -10,17 +10,17 @@ currently absent/empty, unless ``overwrite`` is set.
 """
 from __future__ import annotations
 
-import base64
+import copy
+import os
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-import mutagen
-from mutagen.flac import Picture
-from mutagen.mp4 import MP4, MP4Cover  # type: ignore[reportPrivateImportUsage]
 from backtrack.id3 import tag_registry as _reg
 from backtrack.id3.tag_formats import (compilation_flag, delete, embedded_cover, field_of_frame, has_home,
-                                       is_mp3, kind as format_kind, load_id3, open_tags, pair, save_id3,
-                                       set_compilation, set_pair, set_text, texts)
-from backbone.log import quietly
+                                       is_mp3, kind as format_kind, load_id3, open_tags, pair, picture_mime,
+                                       save_id3, set_compilation, set_pair, set_picture, set_text, texts)
+from backbone.log import log, quietly
 
 # The fields this writer understands (track/disc carry their totals). The
 # compilation flag is not a user field: it rides along when a compilation is
@@ -34,6 +34,217 @@ FIELDS = ('title', 'artist', 'album_artist', 'album', 'track', 'disc',
 # from the canonical table in tag_registry; `auto` marks a sort tag as one an
 # ordinary write should produce.
 _SORT_MAP = {t.field: field_of_frame(t.frame) for t in _reg.SORT_TAGS if t.auto}
+
+
+# --- taking a write back -------------------------------------------------------
+#
+# Writing a tag, and renaming the file it sits in, are the things this app
+# does that it can't offer to undo by re-reading the file afterwards, so what
+# the file held and the name it went under are kept before the write lands. A whole tag block rather than the fields being written: every
+# editor here saves a tag object, not a field list (the ID3 screen saves a
+# mutagen ID3, the key/value screen a VComment or MP4Tags), and one snapshot
+# per file serves all of them, covers and odd frames included.
+#
+# ponytail: the snapshots live in this process only, and a cover is held whole,
+# so the cap below is what keeps a long session's memory in hand. A journal on
+# disk, or per-field diffs, if either ever matters.
+
+_UNDO_EDITS = 10               # user actions that can still be taken back
+_UNDO_FILES = 100              # files held across all of them
+
+
+@dataclass
+class Edit:
+    """One thing the user did, and what every file it touched held before it:
+    the tags it held, the name it went under, or both."""
+    what: str
+    when: float = field(default_factory=time.time)
+    before: dict = field(default_factory=dict)       # path → its tags as they were
+    moves: dict = field(default_factory=dict)        # path now → the path it was renamed from
+    stamp: dict = field(default_factory=dict)        # path now → its mtime once the edit was done
+
+    @property
+    def files(self) -> int:
+        """How many files it took in, written to or renamed."""
+        return len(set(self.before) | set(self.moves.values()))
+
+    @property
+    def at(self) -> dict:
+        """Where each file is now, keyed by the path it had when it was noted."""
+        return {was: now for now, was in self.moves.items()}
+
+
+_journal: list[Edit] = []      # oldest first
+_open: list[Edit] = []         # the action being recorded, while one is
+
+
+@contextmanager
+def undoable(what: str):
+    """Record every tag write and rename inside as one thing the user can take
+    back, called `what` ("Set copyright on 12 files"). Nested uses join the action
+    already open rather than starting one of their own, so a bulk run is one
+    entry however many layers it goes through. An action that wrote nothing
+    leaves no entry."""
+    if _open:
+        yield _open[-1]
+        return
+    edit = Edit(what)
+    _open.append(edit)
+    try:
+        yield edit
+    finally:
+        _open.pop()
+        if edit.before or edit.moves:
+            # What each file looked like once this was done, so undo can tell
+            # a file nothing has touched since from one something has. A file
+            # the action renamed as well is stamped where it ended up.
+            at = edit.at
+            for path in {at.get(p, p) for p in edit.before} | set(edit.moves):
+                try:
+                    edit.stamp[path] = os.path.getmtime(path)
+                except OSError:
+                    pass
+            _journal.append(edit)
+            _prune()
+
+
+def note(path: str) -> None:
+    """Keep what `path` holds now, before something writes to it. Only the
+    first note of a file within one action counts: the state to go back to is
+    the one before the action started. Does nothing outside `undoable`, and
+    a file whose tags can't be read is left out rather than promised."""
+    if not _open or path in _open[-1].before:
+        return
+    try:
+        tags, _save = open_tags(path)
+        _open[-1].before[path] = copy.deepcopy(tags)
+    except Exception as exc:                 # noqa: BLE001 (never let this stop a write)
+        log.info("no undo kept for %s: %s", path, exc)
+
+
+def note_moves(moves: dict) -> None:
+    """Keep where renamed files came from, `moves` being each file's old path →
+    the one it has now, so the rename goes back with the rest of the action.
+    Does nothing outside `undoable`, and a file renamed twice within one action
+    is remembered from the name it had when the action started. One call's
+    moves all happen at once — two files can swap names — so they are chained
+    onto what is already kept, not onto each other."""
+    if not _open:
+        return
+    kept = _open[-1].moves
+    kept.update({new: kept.pop(old, old) for old, new in moves.items()})
+
+
+def _prune() -> None:
+    """Drop the oldest entries until the journal is back inside its caps. The
+    file cap counts the tag snapshots, which are what hold the memory: a
+    remembered rename is two paths. The newest entry is kept whatever its
+    size, so the last thing the user did can always be taken back — a big
+    edit is the one they most want back, not the one to forget first."""
+    while len(_journal) > _UNDO_EDITS or (
+            len(_journal) > 1 and sum(len(e.before) for e in _journal) > _UNDO_FILES):
+        _journal.pop(0)
+
+
+def history() -> list[Edit]:
+    """What can still be taken back, newest first."""
+    return list(reversed(_journal))
+
+
+def forget() -> None:
+    """Drop the journal (a library rescan, a test)."""
+    _journal.clear()
+
+
+def _untouched(edit: Edit, key: str, path: str) -> bool:
+    """True unless something has written to `path` since the edit was made.
+    `key` is where the file was when the edit finished, which is what was
+    stamped; after a rename is taken back that is no longer where it lives."""
+    stamp = edit.stamp.get(key)
+    try:
+        return stamp is None or os.path.getmtime(path) == stamp
+    except OSError:
+        return False
+
+
+def _undo_moves(edit: Edit) -> tuple[set, list[str]]:
+    """Put renamed files back under the names they had, through the same
+    two-phase rename that moved them, so the files beside them, their plays,
+    their book positions and the saved queue all follow them back. A name that
+    is taken again is left alone rather than written over. Returns (the paths
+    put back, the ones that couldn't be), and forgets the moves it undid so a
+    second try only takes on what is left."""
+    from backtrack.id3.bulk_ops import rename_files
+    from backtrack.music_library import live_library
+    going = {now: was for now, was in edit.moves.items() if _untouched(edit, now, now)}
+    failed = []
+    for now in edit.moves:
+        if now not in going:
+            log.warning("%s has changed since: left under its new name", now)
+            failed.append(now)
+    pairs = []
+    for now, was in going.items():
+        # A name taken again is left alone, unless what holds it is on its way
+        # out in this same undo: that is the swap the two-phase rename is for.
+        if os.path.exists(was) and was not in going:
+            log.warning("%s is taken again: %s left under its new name", was, now)
+            failed.append(now)
+        else:
+            pairs.append((now, was))
+    if not pairs:
+        return set(), failed
+    bad: list[str] = []
+
+    def _note(kind, change, _text) -> None:
+        if kind == 'error':
+            bad.append(change.path)
+
+    rename_files(pairs, live_library() or [], on_event=_note)   # no sync running: no entries to follow
+    for now, _was in pairs:
+        if now not in bad:
+            edit.moves.pop(now, None)
+    failed += bad
+    return {was for now, was in pairs if now not in bad}, failed
+
+
+def undo(edit: Edit) -> tuple[int, list[str]]:
+    """Put every file in `edit` back as it was — under the name it had, holding
+    the tags it held — and bring the library's entry for each one up to date.
+    Returns (files put back, the paths that couldn't be), and the entry is kept
+    when any of them couldn't, so it can be tried again once whatever stopped
+    it is out of the way.
+
+    A file something else has written to since is left alone rather than
+    rolled back over: undo takes back this app's edit, not someone else's.
+    """
+    from backtrack.music_library import live_library, refresh_library_entry
+    at = edit.at
+    # Names first: the snapshots below are keyed by the path each file had
+    # before the action, which is where it lives again once this is done.
+    done, failed = _undo_moves(edit) if edit.moves else (set(), [])
+    for path, snap in edit.before.items():
+        try:
+            if not _untouched(edit, at.get(path, path), path):
+                log.warning("%s has changed since: left as it is", path)
+                failed.append(path)
+                continue
+            tags, save = open_tags(path)
+            tags.clear()
+            for key in snap.keys():
+                tags[key] = snap[key]
+            save()
+            done.add(path)
+        except Exception as exc:             # noqa: BLE001 (one unwritable file isn't the rest)
+            log.warning("couldn't put %s back: %s", path, exc)
+            failed.append(path)
+            continue
+        try:
+            refresh_library_entry(live_library(), path)
+        except Exception as exc:             # noqa: BLE001 (the sync picks it up anyway)
+            log.info("library entry not refreshed for %s: %s", path, exc)
+    if not failed and edit in _journal:
+        _journal.remove(edit)
+    return len(done), failed
 
 
 def _is_placeholder(value) -> bool:
@@ -182,6 +393,7 @@ def write_fields(path: str, values: dict, apply_fields, overwrite: bool = False)
                     res.written.append(f'{base}_sort')
 
         if res.written:
+            note(path)                  # what the file holds, before the save lands
             save()                      # ID3 is v2.4 iff a multi-value frame is present
     except Exception as e:                  # never let one bad file abort a bulk run
         return WriteResult(error=str(e))
@@ -204,6 +416,7 @@ def clear_fields(path: str, fields) -> WriteResult:
         tags, save = open_tags(path)
         res.written = [f for f in fields if delete(tags, f)]
         if res.written:
+            note(path)
             save()
     except Exception as e:                  # never let one bad file abort a bulk run
         return WriteResult(error=str(e))
@@ -214,6 +427,7 @@ def clear_fields(path: str, fields) -> WriteResult:
 def write_replaygain(path: str, gain_db: float, peak: float) -> None:
     """Store a track's ReplayGain (gain in dB, linear peak) where its kind keeps
     it; ID3 also gets an RVA2 frame, which players that ignore the text read."""
+    note(path)
     tags, save = open_tags(path)
     set_text(tags, 'replaygain_track_gain', [f"{gain_db:+.2f} dB"])
     set_text(tags, 'replaygain_track_peak', [f"{peak:.6f}"])
@@ -268,6 +482,7 @@ def retype_cover(path: str, pic_type: int) -> WriteResult:
         stale = [f for f in frames if int(getattr(f, 'type', 3)) != int(pic_type)]
         if not stale:
             return res
+        note(path)
         for frame in stale:
             rebuilt = create_apic_frame(getattr(frame, 'data', b''),
                                         getattr(frame, 'mime', 'image/jpeg'),
@@ -284,33 +499,6 @@ def retype_cover(path: str, pic_type: int) -> WriteResult:
         return WriteResult(error=str(e))
 
     return res
-
-
-def _vorbis_picture(data: bytes, mime: str, pic_type: int, desc: str) -> Picture:
-    pic = Picture()
-    pic.data, pic.mime, pic.type, pic.desc = data, mime, pic_type, desc
-    return pic
-
-
-def _set_vorbis_cover(path: str, pic: Picture | None) -> None:
-    """Make `pic` a FLAC's or Ogg file's only picture (None: remove them all).
-    FLAC keeps pictures in their own blocks; Ogg in METADATA_BLOCK_PICTURE comments."""
-    f = mutagen.File(path)
-    if f is None:
-        raise ValueError("not a readable audio file")
-    if hasattr(f, 'clear_pictures'):
-        f.clear_pictures()
-        if pic is not None:
-            f.add_picture(pic)
-    else:
-        if f.tags is None:
-            f.add_tags()
-        for key in ('METADATA_BLOCK_PICTURE', 'COVERART', 'COVERARTMIME'):
-            if key in f.tags:
-                del f.tags[key]
-        if pic is not None:
-            f.tags['METADATA_BLOCK_PICTURE'] = [base64.b64encode(pic.write()).decode('ascii')]
-    f.save()
 
 
 def write_cover(path: str, data: bytes, mime: str, *, pic_type: int = 3,
@@ -335,27 +523,9 @@ def write_cover(path: str, data: bytes, mime: str, *, pic_type: int = 3,
             res.skipped_existing.append('cover')
             return res
 
-        if kind == 'id3':
-            from backtrack.id3.tag_handler import create_apic_frame
-            audio = load_id3(path)
-            frame = create_apic_frame(data, mime, pic_type, desc)
-            if frame is None:
-                return WriteResult(error='could not build APIC frame')
-            audio.delall('APIC')
-            audio.add(frame)
-            save_id3(audio, path)
-        elif kind == 'vorbis':
-            _set_vorbis_cover(path, _vorbis_picture(data, mime, pic_type, desc))
-        else:  # mp4
-            fmt = (MP4Cover.FORMAT_PNG if mime == 'image/png'
-                   else MP4Cover.FORMAT_JPEG if mime == 'image/jpeg' else None)
-            if fmt is None:
-                return WriteResult(skipped_format=True)
-            audio = MP4(path)
-            if audio.tags is None:
-                audio.add_tags()
-            audio.tags['covr'] = [MP4Cover(data, imageformat=fmt)]
-            audio.save()
+        note(path)                      # the art it had, before this one goes on
+        if not set_picture(path, data, mime, pic_type, desc):
+            return WriteResult(skipped_format=True)
     except Exception as e:
         return WriteResult(error=str(e))
 
@@ -371,16 +541,53 @@ def remove_cover(path: str) -> WriteResult:
     if not has_cover(path):
         return WriteResult()
     try:
-        if kind == 'id3':
-            audio = load_id3(path)
-            audio.delall('APIC')
-            save_id3(audio, path)
-        elif kind == 'vorbis':
-            _set_vorbis_cover(path, None)
-        else:
-            audio = MP4(path)
-            audio.tags.pop('covr', None)
-            audio.save()
+        note(path)
+        set_picture(path, None)
     except Exception as e:
         return WriteResult(error=str(e))
     return WriteResult(written=['cover'])
+
+
+
+
+def copy_tags(src: str, dst: str) -> None:
+    """Every tag of `src` written to `dst`, whatever either's format (a
+    re-encode's copy): each library field and number pair where the new kind
+    has a home for it, the compilation flag, the people credited, the cover
+    (the front one first), and the lyrics, synced kept synced. Between two
+    files of one kind (FLAC → Opus), every raw tag besides, so what no field
+    names (MusicBrainz ids, say) comes too."""
+    from backtrack.id3.tag_formats import (PAIR_HOMES, TAG_HOMES, credits, embedded_pictures, kv_items,
+                                           kv_set, set_credits, tags_kind)
+    from backtrack.lyrics import files as lyric_files
+
+    source, _ = open_tags(src)
+    tags, save = open_tags(dst)
+    k_src, k = tags_kind(source), tags_kind(tags)
+    if k_src == k and k != 'id3':
+        for key, values in kv_items(source):
+            with quietly():
+                kv_set(tags, key, values)
+    elif k_src == k == 'id3':
+        for frame in source.values():
+            if frame.FrameID not in ('APIC', 'SYLT', 'USLT'):      # pictures and lyrics below
+                tags.add(frame)
+    for f in TAG_HOMES:
+        if f != 'lyrics' and has_home(k, f) and (values := texts(source, f)):
+            set_text(tags, f, values)
+    for f in PAIR_HOMES:
+        if has_home(k, f) and (p := pair(source, f)) is not None:
+            set_pair(tags, f, *p)
+    if compilation_flag(source):
+        set_compilation(tags, True)
+    if people := credits(source):
+        set_credits(tags, people)
+    save()
+
+    pictures = sorted(embedded_pictures(src), key=lambda p: p[1] != 3)     # the front cover first
+    if pictures:
+        data, pic_type, desc = pictures[0]
+        write_cover(dst, data, picture_mime(data), pic_type=pic_type, desc=desc, overwrite=True)
+    rows, _source = lyric_files.track_lyrics(src)
+    if rows:
+        lyric_files.write_rows(dst, rows, alone=True)

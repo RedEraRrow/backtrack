@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from backbone import keys, prompt, ui
 from backtrack import chapter_edit as ce
-from backtrack.menus.common import _menu_header, _TRACK_COLUMNS
+from backtrack.menus.common import _menu_header, _CHAPTER_COLUMNS
 from backtrack.music_library import chapter_label, library_entry, refresh_library_entry, track_title
 
 keys.define("chapter_edit", "Chapter editor", [
@@ -18,6 +18,17 @@ def _playing_at(path: str) -> float | None:
     from backtrack.playback.session import current_now_playing
     np = current_now_playing()
     return float(np.get('elapsed') or 0) if np and np.get('file_path') == path else None
+
+
+def _ask_time(question: str, start: float) -> str | None:
+    """A chapter time: the h:mm:ss.mmm field by default, the plain line behind
+    it on ^t, which is where ``+1.5`` and ``-0.2`` (nudges from where it is
+    now) can be typed. Gives back whatever was entered, for `ce.parse_time`."""
+    shown = ce.format_time(start)
+    clock = shown if shown.count(':') == 2 else f"0:{shown}"
+    return prompt.with_raw_fallback(
+        lambda: prompt.time_edit(question, initial=clock),
+        lambda: prompt.text(f"{question} (h:mm:ss, or \u00b1 seconds):", default=shown))
 
 
 def chapter_editor(path: str, focus: int, library: list | None) -> None:
@@ -60,7 +71,7 @@ def chapter_editor(path: str, focus: int, library: list | None) -> None:
         if dirty:
             hints['chapter_edit.save'] = 'save'
         choice = prompt.select("Chapters:", choices=rows or [prompt.Choice(title="No chapters", value="__none__")],
-                               header=_menu_header(name, sub), columns=_TRACK_COLUMNS,
+                               header=_menu_header(name, sub), columns=_CHAPTER_COLUMNS,
                                index=min(cursor, max(0, len(rows) - 1)),
                                shortcuts={'chapter_edit.add': '__add__', 'chapter_edit.save': '__save__'},
                                extra_hints=hints, choose_label="Edit")
@@ -78,7 +89,7 @@ def chapter_editor(path: str, focus: int, library: list | None) -> None:
         if choice == "__add__":
             here = _playing_at(path)
             start_s = ce.format_time(here if here is not None else chapters[cursor][0] if chapters else 0.0)
-            when = prompt.text("New chapter starts at, as h:mm:ss or ± seconds:", default=start_s)
+            when = _ask_time("New chapter starts at", ce.parse_time(start_s))
             if not when:
                 continue
             title = prompt.text("Title:") or ""
@@ -101,7 +112,7 @@ def chapter_editor(path: str, focus: int, library: list | None) -> None:
                 if new is not None:
                     chapters = ce.rename(chapters, cursor, new)
             elif act == "Move start":
-                when = prompt.text("Starts at, as h:mm:ss or ± seconds:", default=ce.format_time(start))
+                when = _ask_time("Starts at", start)
                 if when:
                     chapters = ce.move(chapters, cursor, ce.parse_time(when, start), duration)
             elif act == "Play from here":

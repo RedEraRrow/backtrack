@@ -17,6 +17,7 @@ import re
 
 from backbone import datetime_parse as dtp
 from backbone import numbering
+from backtrack.music_library import disc_label as _fmt_disc, disc_of
 
 
 def _num(v) -> int:
@@ -44,19 +45,15 @@ def _fnum(v) -> float:
 def order_tracks(songs: list) -> list:
     """Order song dicts by disc, then track, then filename (natural-ish).
 
-    Disc and track sort on :func:`_fnum`, so an interleaved ``1.5`` disc lands
-    between 1 and 2 instead of ahead of everything.
+    Disc sorts on :func:`disc_of` and track on :func:`_fnum`, so an
+    interleaved ``1.5`` disc lands between 1 and 2 instead of ahead of
+    everything, and an untagged file sits with disc 1 rather than before it.
     """
     def key(s):
         """(disc, track, filename) ordering tuple for one song."""
         base = os.path.basename(str(s.get('path', ''))).lower()
-        return (_fnum(s.get('disc')), _fnum(s.get('track')), base)
+        return (disc_of(s), _fnum(s.get('track')), base)
     return sorted(songs, key=key)
-
-
-def _fmt_disc(x: float) -> str:
-    """Render a disc number without a trailing '.0' (2.0 → '2', 1.5 → '1.5')."""
-    return str(int(x)) if float(x).is_integer() else str(x)
 
 
 def disc_ranges(ordered: list) -> list:
@@ -68,7 +65,7 @@ def disc_ranges(ordered: list) -> list:
     """
     runs: list = []
     for pos, s in enumerate(ordered, start=1):
-        d = _fnum(s.get('disc'))
+        d = disc_of(s)
         if runs and runs[-1][2] == d:
             runs[-1][1] = pos
         else:
@@ -126,7 +123,7 @@ def _date_group_indices(ordered: list, granularity: str, group_size: int = 1) ->
         seen: dict = {}
         out = []
         for s in ordered:
-            d = _fnum(s.get('disc'))
+            d = disc_of(s)
             if d not in seen:
                 seen[d] = len(seen) + 1
             out.append(seen[d])
@@ -149,7 +146,7 @@ def renumber_tracks(ordered: list, mode: str) -> dict:
     else:                                            # per_disc
         groups: dict = {}
         for s in ordered:
-            groups.setdefault(_fnum(s.get('disc')) or 1.0, []).append(s)
+            groups.setdefault(disc_of(s), []).append(s)
         for members in groups.values():
             total = len(members)
             for i, s in enumerate(members, start=1):
@@ -296,7 +293,7 @@ def assign_range_schedules(ordered: list, specs: list) -> dict:
         for pos in range(lo_c, hi_c + 1):
             s = ordered[pos - 1]
             if str(step).strip().lower().startswith('disc'):
-                d = _fnum(s.get('disc'))
+                d = disc_of(s)
                 if prev_disc is None or d != prev_disc:
                     idx += 1
                     prev_disc = d
@@ -324,20 +321,16 @@ def reflow_discs(ordered: list, renumber: bool = True, disc_totals: bool = True,
 
     Returns ``{path: {field: value}}`` shaped for ``tag_writer.write_fields``.
     """
-    def _disc_of(s) -> float:
-        """A song's disc number, defaulting an untagged file to disc 1."""
-        return _fnum(s.get('disc')) or 1.0
-
     counts: dict = {}
     for s in ordered:
-        d = _disc_of(s)
+        d = disc_of(s)
         counts[d] = counts.get(d, 0) + 1
     discs = sorted(counts)
     dense = {d: i + 1 for i, d in enumerate(discs)}
 
     out: dict = {}
     for s in ordered:
-        d = _disc_of(s)
+        d = disc_of(s)
         fields: dict = {'disc': dense[d] if renumber else _fmt_disc(d)}
         if disc_totals:
             fields['total_discs'] = len(discs)

@@ -3,6 +3,7 @@ word lists, TAP, AUDITION, the timestamp editor), plus the mouse, the review
 walkthrough and the shared player transport. Mixed into the editor session,
 whose state and actions these read and call."""
 from __future__ import annotations
+import copy
 from backtrack.id3.tag_formats import load_id3
 import os
 from backtrack.music_library import format_value_list
@@ -16,7 +17,7 @@ from backbone.prompt import chrome as _prompt_chrome
 from backtrack.lyrics import bkts, text as _lt
 from backtrack.lyrics.md_overlay import _SD_SCOPES, _sd_scope, mid_line_direction
 from backtrack.lyrics.time_fields import _EDIT_END, _EDIT_START, _ts_parts
-from backtrack.lyrics.sync_doc import SOURCE_TRANSCRIPT, _make_stage_dir
+from backtrack.lyrics.sync_doc import SOURCE_TRANSCRIPT, _clear_seg_timing, _make_stage_dir, _seg_timed
 from backtrack.lyrics.verify import _make_dead_air
 from backtrack.lyrics.editor_view import AUDITION, EDIT, SEG, TAP, WORD, _AUD_COARSE, _AUD_STEP, _HAS_AUDIO
 from backbone.log import log
@@ -32,12 +33,12 @@ def _np_transport(action: str) -> None:
 
 _QUIT = object()     # a key handler's "leave the editor" (Esc; q quits the app)
 
-# Seconds each nudge moves a timestamp: the line and word lists, and TAP (which
-# moves the line before the cursor). AUDITION moves the whole line by ear.
+# Seconds each nudge moves a timestamp in the line and word lists, and each
+# seek moves TAP's audio. AUDITION moves the whole line by ear.
 _LIST_NUDGES = {'lyrics.back_025': -0.25, 'lyrics.fwd_025': 0.25, 'lyrics.back_01': -0.1,
                 'lyrics.fwd_01': 0.1, 'lyrics.back_1': -1.0, 'lyrics.fwd_1': 1.0}
-_TAP_NUDGES = {'lyrics_tap.back_025': -0.25, 'lyrics_tap.fwd_025': 0.25,
-               'lyrics_tap.back_01': -0.1, 'lyrics_tap.fwd_01': 0.1}
+_TAP_SEEKS = {'lyrics_tap.back_5': -5.0, 'lyrics_tap.fwd_5': 5.0,
+              'lyrics_tap.back_1': -1.0, 'lyrics_tap.fwd_1': 1.0}
 _AUD_SHIFTS = {'lyrics_audition.back_step': -_AUD_STEP, 'lyrics_audition.fwd_step': _AUD_STEP,
                'lyrics_audition.back_coarse': -_AUD_COARSE, 'lyrics_audition.fwd_coarse': _AUD_COARSE}
 
@@ -64,7 +65,7 @@ class _KeyHandlers:
         """One key: the shared transport and hint keys, the mouse, the review
         walkthrough, then whatever the current mode does with it. Returns _QUIT
         to leave the editor."""
-        if self._transport(key):
+        if self.mode != TAP and self._transport(key):      # tap sync has those keys for its own audio
             return
         if _promptmod.is_hints_key(key, key_free=self.mode != EDIT):
             _promptmod.toggle_hints()
@@ -209,7 +210,9 @@ class _KeyHandlers:
             old_prev_end = self.segs[self.cursor - 1].get("end") if self.cursor > 0 else None
             corrected    = round(self.play_pos + self.tap_offset_s, 3)
             self.segs[self.cursor]["start"] = max(0.0, corrected)
-            if self.cursor > 0 and self.segs[self.cursor - 1].get("end") is None:
+            # The line before ends where this starts, unless it has an end of
+            # its own (not just the one an earlier tap of this line gave it).
+            if self.cursor > 0 and old_prev_end in (None, old_start):
                 self.segs[self.cursor - 1]["end"] = self.segs[self.cursor]["start"]
             self.undo_stack.append(('tap', self.cursor, old_start, old_prev_end))
             self.dirty = True
@@ -217,8 +220,13 @@ class _KeyHandlers:
                 self.cursor += 1
             else:
                 self.mode = SEG; self.do_stop()  # reached end: done
-        elif act in _TAP_NUDGES and self.cursor > 0:
-            self.apply_segs([self.cursor - 1], _TAP_NUDGES[act])
+        elif act in _TAP_SEEKS:
+            self.tap_seek(_TAP_SEEKS[act])
+        elif act == 'lyrics_tap.line_back' and self.cursor > 0:
+            self.cursor -= 1
+            self.do_preview(self.tap_lead(self.cursor))
+        elif act == 'lyrics_tap.skip' and self.cursor < n - 1:
+            self.cursor += 1
         return
 
     def _keys_audition(self, key: str) -> object:
@@ -327,15 +335,19 @@ class _KeyHandlers:
             return self._cycle_direction()
         elif line and name == 'fill_gaps':
             return self._fill_gaps()
+        elif line and name == 'shift_all':
+            return self._shift_all()
+        elif line and name == 'clear':
+            self._clear_timings(sorted(self.selected) if self.selected else [self.cursor])
+        elif line and name == 'clear_all':
+            return self._clear_all_timings()
         elif line and name == 'overlay':
             return self._toggle_overlay()
         elif line and name == 'commit_dirs':
             return self._commit_directions()
         elif line and name == 'tap':
-            if _HAS_AUDIO:
-                self.mode = TAP
-                start_s = self.segs[self.cursor].get("start") or self.play_pos
-                self.do_preview(start_s)
+            if _HAS_AUDIO and self.segs:
+                self.tap_begin()
         elif line and name == 'audition':
             if _HAS_AUDIO and self.mp is not None and self.segs:
                 self.mode = AUDITION
@@ -563,6 +575,74 @@ class _KeyHandlers:
             self.dirty = True
             self.refresh_overlay()
             ui.show_status(f"Stage direction is now {_next}")
+
+    def _clear_timings(self, idxs: list[int]) -> bool:
+        """The lines' timings gone, words' too: untimed, for tap sync to stamp
+        again. One undo. Whether any had one."""
+        timed = [i for i in idxs if i < len(self.segs) and _seg_timed(self.segs[i])]
+        if not timed:
+            ui.show_status("No timing to clear there.")
+            return False
+        self.undo_stack.append(('snapshot', copy.deepcopy(self.segs)))
+        for i in timed:
+            _clear_seg_timing(self.segs[i])
+        self.dirty = True
+        ui.show_status(f"Cleared the timing of {ui.plural(len(timed), 'line')}: "
+                       f"{keys.label('lyrics.undo', first=True)} undoes it.")
+        return True
+
+    def _clear_all_timings(self) -> object:
+        """Z: every line's timing cleared, after a confirm screen."""
+        timed = [i for i, seg in enumerate(self.segs) if _seg_timed(seg)]
+        if not timed:
+            ui.show_status("No line has a timing to clear.")
+            return None
+        _restore_term_attrs(self.fd, self.old)
+        disable_mouse()                 # the app's screen keeps it on (ui.enter_alt_screen)
+        try:
+            sure = _promptmod.confirm(f"Clear the timings of all {ui.plural(len(timed), 'line')}? "
+                                      "Nothing is saved until you save.")
+        finally:
+            _set_raw(self.fd)
+            enable_mouse()
+            self.w.anchor_reset()
+        if sure:
+            self._clear_timings(timed)
+        return None
+
+    def _shift_all(self) -> object:
+        """o: move every timed line, words and all, by a number of seconds
+        typed in (negative: earlier), no further back than 0:00. One undo."""
+        timed = [i for i, seg in enumerate(self.segs) if seg.get("start") is not None]
+        if not timed:
+            ui.show_status("No line has a timestamp to shift.")
+            return None
+        _restore_term_attrs(self.fd, self.old)
+        disable_mouse()                 # the app's screen keeps it on (ui.enter_alt_screen)
+        try:
+            ans = _prompt_text("Shift every line by how many seconds? (e.g. 1.5 later, -0.3 earlier)")
+        finally:
+            _set_raw(self.fd)
+            enable_mouse()
+            self.w.anchor_reset()
+        if not (ans or "").strip():
+            return None
+        try:
+            delta = float(ans.strip().replace(",", ".").removesuffix("s"))
+        except ValueError:
+            ui.show_error(f"“{ans.strip()}” isn't a number of seconds")
+            return None
+        earliest = min(t for i in timed for t in (self.segs[i]["start"],
+                       *(w["start"] for w in self.segs[i].get("words", []) if w.get("start") is not None)))
+        held = earliest + delta < 0
+        delta = round(max(delta, -earliest), 3)
+        if not delta:
+            ui.show_status("Nothing moved: the first line is at 0:00 already.")
+            return None
+        self.apply_segs(timed, delta)
+        ui.show_status(f"Moved {ui.plural(len(timed), 'line')} {abs(delta):g}s {'later' if delta > 0 else 'earlier'}"
+                       + (" (as far as 0:00)" if held else "") + f": {keys.label('lyrics.undo', first=True)} undoes it.")
+        return None
 
     def _fill_gaps(self) -> object:
         """r: fill the gaps between timed lines with dead air, and time any untimed

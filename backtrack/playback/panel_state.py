@@ -192,7 +192,8 @@ keys.define("player_arrange", "Player: arranging panels", [
 
 
 def arrange_key(key: str) -> bool:
-    """A key while arranging (player_arrange): next / previous panel. Up and
+    """A key or click while arranging (player_arrange): next / previous panel,
+    or the one clicked (a click on a hint is its key). Up and
     down move it within its place, and past the end of one into the next, top
     band → above the player → below it → bottom band (from a column, out into
     the band at that end). Left and right move it between the left column,
@@ -202,8 +203,18 @@ def arrange_key(key: str) -> bool:
     kind = _ui_state['arranging']
     if kind is None:
         return False
-    act = keys.action(key, 'player_arrange')
     order = _frame.get('panel_order') or []
+    if key.startswith('MOUSE_CLICK:'):
+        from backtrack.playback.player_controls import hint_click_key
+        _b, row, col = (int(n) for n in key.split(':')[1:4])
+        boxes = _frame.get('panel_boxes') or {}
+        clicked = next((k for k in order if k in boxes and boxes[k][0] <= row <= boxes[k][1]
+                        and boxes[k][2] <= col <= boxes[k][3]), None)
+        if clicked:
+            _ui_state['arranging'] = clicked
+            return True
+        key = hint_click_key(row, col) or ''         # a clicked hint: its key
+    act = keys.action(key, 'player_arrange')
     arr = _ui_state['panels'][_frame.get('shape') or 'wide']
     at = next((i for i, (k, _s) in enumerate(arr) if k == kind), None)
     if act == 'player_arrange.done' or keys.pressed(key, 'player.panel') or at is None or kind not in order:

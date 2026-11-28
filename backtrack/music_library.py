@@ -17,6 +17,7 @@ from backtrack.config import setting
 from backtrack.id3.tag_formats import (  # noqa: F401 (MP4_EXTENSIONS, compilation_flag re-exported)
     AUDIO_EXTENSIONS, MP4_EXTENSIONS, PAIR_HOMES, compilation_flag, credits as tag_credits, kind as tag_kind,
     load_id3, open_tags, pair, tags_kind, texts)
+from backbone import ui
 from backbone.log import log, quietly
 from backtrack import tuning as tune
 
@@ -110,6 +111,18 @@ def to_num(v: Any) -> float:
         return 0.0
 
 
+def disc_of(song: dict) -> float:
+    """The disc a track belongs to, as a number: '01', '1' and '1/2' all mean
+    disc 1, an untagged (or 0) file counts as disc 1 the way renumbering
+    treats it, and a disc parked at 1.5 keeps its fraction."""
+    return to_num(song.get('disc')) or 1.0
+
+
+def disc_label(n: float) -> str:
+    """A disc number as it's written: 2.0 → '2', 1.5 → '1.5'."""
+    return str(int(n)) if float(n).is_integer() else str(n)
+
+
 def start_background_sync(library: list) -> None:
     """Start (or wake) the daemon thread that periodically reconciles the library
     against disk. Safe to call repeatedly: a live thread is just re-triggered."""
@@ -145,12 +158,10 @@ def library_entry(path: str, by_path: dict | None = None) -> dict:
     return by_path.get(path) or get_metadata(path)
 
 
-def _reconcile_library(library: list, music_dirs, ignore_hidden: bool = False) -> bool:
-    """Add files that appeared and drop entries whose file vanished, under any of
-    `music_dirs` (an external rename/move shows up as a remove + an add). Cheap:
-    a directory walk (no tag parsing) diffed against the known paths; tags are
-    read only for new files. Mutates `library` in place; returns True
-    if anything changed.
+def _disk_changes(library: list, music_dirs) -> tuple[set, list]:
+    """(removed, added): the library's paths whose file has gone, and the audio
+    files on disk it hasn't got, under any of `music_dirs`. A directory walk,
+    no tags read.
 
     Guarded against a temporarily unavailable directory (unmounted/network
     drive) **per root**: a root that scans empty while the cache still holds
@@ -185,19 +196,23 @@ def _reconcile_library(library: list, music_dirs, ignore_hidden: bool = False) -
         on_disk |= found
         covered |= under
 
-    if not on_disk and not covered:
-        return False
-
-    changed = False
     # Roots can nest, so removal is judged against every live root at once: a
     # path still present under one of them is never dropped for missing another.
-    removed = covered - on_disk
+    return covered - on_disk, sorted(on_disk - known)
+
+
+def _reconcile_library(library: list, music_dirs, ignore_hidden: bool = False,
+                       changes: tuple[set, list] | None = None) -> bool:
+    """Add files that appeared and drop entries whose file vanished, under any of
+    `music_dirs` (an external rename/move shows up as a remove + an add):
+    `changes`, else _disk_changes. Tags are read only for new files. Mutates
+    `library` in place; returns True if anything changed."""
+    removed, added = changes or _disk_changes(library, music_dirs)
+    changed = False
     if removed:
         library[:] = [t for t in library if t['path'] not in removed]
         changed = True
-
-    current = {track['path'] for track in library}
-    for path in sorted(on_disk - current):
+    for path in added:
         meta = get_metadata(path)
         if ignore_hidden and meta.get('grouping') == 'HIDDEN':
             continue
@@ -244,51 +259,60 @@ def drop_moved(paths: list) -> list:
     return present
 
 
+def _stale(library: list) -> tuple[list, bool]:
+    """The tracks whose file changed since it was read (or that were read by an
+    older METADATA_VERSION), and whether any track only gained its `added`
+    date (one stat, no re-read). Files that have gone are left to
+    _disk_changes."""
+    stale, dated = [], False
+    for track in list(library):
+        try:
+            st = os.stat(track['path'])
+        except OSError:
+            continue
+        if 'added' not in track:                 # cached before it was recorded: no re-read for it
+            track['added'] = file_added(st)
+            dated = True
+        if st.st_mtime != track.get('cached_mtime', 0) or track.get('meta_version') != METADATA_VERSION:
+            stale.append(track)
+    return stale, dated
+
+
 def _sync_worker(library: list) -> None:
-    """Worker thread for background library synchronization."""
+    """Worker thread for background library synchronization: every
+    SYNC_INTERVAL_SECONDS (or when woken), a quiet look for files added,
+    removed or changed on disk; only when there are some does it show as a
+    job, read them and save the cache."""
     global _cache_mtime
     from backbone import ui
 
     while True:
         library = _sync_state.get("library") or library
-
-        ui.set_status("sync", "Checking library for updates…")
-        changed = False
-
-        # Reconcile with the filesystem: pick up files added/removed/renamed
-        # outside the app (a rename is just a remove + an add).
         try:
             from backtrack.config import load_config, music_dirs as _music_dirs
             cfg = load_config()
             roots = _music_dirs(cfg)
             ignore_hidden = bool(setting(cfg, 'ignore_hidden_files'))
-        except Exception:
+        except Exception as exc:                 # noqa: BLE001 (a bad config never stops the sync)
+            log.warning("library sync: couldn't read the music directories: %s", exc)
             roots, ignore_hidden = [], False
+
+        stale, changed = _stale(library)
         with _reconcile_lock:
-            if _reconcile_library(library, roots, ignore_hidden):
-                changed = True
-
-        # Check for modified files
-        path_map = {track['path']: track for track in library}
-        for i, (path, track) in enumerate(path_map.items()):
+            removed, added = _disk_changes(library, roots)
+            if removed or added:
+                log.info("library sync: %d added, %d removed", len(added), len(removed))
+                ui.set_status("sync", "Syncing library…")
+                changed = _reconcile_library(library, roots, ignore_hidden, (removed, added)) or changed
+        if stale:
+            log.info("library sync: %d changed on disk", len(stale))
+        for i, track in enumerate(stale):
             if i % 20 == 0:
-                ui.set_status("sync", f"Syncing library {i}/{len(library)}")
-
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue
-            if 'added' not in track:                 # cached before it was recorded: no re-read for it
-                track['added'] = file_added(st)
-                changed = True
-
-            if (st.st_mtime != track.get('cached_mtime', 0)
-                    or track.get('meta_version') != METADATA_VERSION):
-                fresh = get_metadata(path)
-                track.update(fresh)
-                track.pop('performers', None)
-                changed = True
-
+                ui.set_status("sync", f"Syncing library {i}/{len(stale)}")
+            track.update(get_metadata(track['path']))
+            track.pop('performers', None)
+            changed = True
+        ui.set_status("sync", None)
         if changed:
             save_library_cache(library, _async=False)
 
@@ -304,7 +328,6 @@ def _sync_worker(library: list) -> None:
             except OSError:
                 pass
 
-        ui.set_status("sync", None)
         _sync_trigger.wait(SYNC_INTERVAL_SECONDS)
         _sync_trigger.clear()
 
@@ -432,29 +455,25 @@ def _audio_format(audio) -> dict:
             'channels': int(getattr(info, 'channels', 0) or 0)}
 
 
-def quality_text(rate: float = 0, depth: str | int = "", channels: int = 0, bitrate: float = 0) -> str:
-    """Audio's quality as the Info panel shows it, a file's (Quality) and the
-    output's alike: "320 kbps · 44.1 kHz · 16-bit · stereo", leaving out what
-    isn't known. `depth` is bits ("16") or words ("32-bit float")."""
-    depth = f"{depth}-bit" if str(depth).isdigit() else str(depth or "")
-    return " · ".join(x for x in (
-        f"{int(bitrate)} kbps" if bitrate else "",
-        f"{float(rate) / 1000:g} kHz" if rate else "",
-        depth,
-        {1: "mono", 2: "stereo"}.get(channels, f"{channels} channels" if channels else ""),
-    ) if x)
-
-
-def format_label(entry: dict) -> str:
-    """The audio's details in one line: "FLAC 24/96 · stereo · 1411 kbps",
-    "AAC 44.1 kHz · mono · 72 kbps"; whatever's unknown is left out."""
+def format_label(entry: dict):
+    """The audio's details in one line, in every width it comes in (ui.Forms,
+    longest first): "FLAC 24/96 · stereo · 2304 kbps" down to "FLAC", the
+    bitrate going first (it follows from the rest); a lossy file's
+    "AAC 44.1 kHz · stereo · 256 kbps" down to "AAC 256 kbps", "AAC", its
+    bitrate kept longest (it's what says how good it is). Whatever's unknown
+    is left out."""
     codec, rate, bits = entry.get('format') or '', entry.get('sample_rate') or 0, entry.get('bit_depth') or 0
     khz = f"{rate / 1000:g}" if rate else ''
-    head = f"{codec} {bits}/{khz}" if bits and khz else f"{codec} {khz} kHz" if khz else codec
+    head = (f"{codec} {bits}/{khz}" if bits and khz else f"{codec} {khz} kHz" if khz else codec).strip()
     ch = entry.get('channels') or 0
-    parts = [head.strip(), {1: 'mono', 2: 'stereo'}.get(ch, f"{ch} ch" if ch else ''),
-             f"{entry['bitrate']} kbps" if entry.get('bitrate') else '']
-    return " · ".join(p for p in parts if p)
+    chans = {1: 'mono', 2: 'stereo'}.get(ch, f"{ch} ch" if ch else '')
+    kbps = f"{entry['bitrate']} kbps" if entry.get('bitrate') else ''
+    line = lambda *parts: " · ".join(p for p in parts if p)          # noqa: E731
+    if bits:
+        forms = (line(head, chans, kbps), line(head, chans), head, codec)
+    else:
+        forms = (line(head, chans, kbps), line(head, kbps), f"{codec} {kbps}".strip(), codec)
+    return ui.Forms(*(f for f in forms if f)) if any(forms) else ui.Forms("")
 
 
 def chapters_of(tags, file_path: str = "") -> list:
@@ -611,6 +630,9 @@ def build_library(directories, ignore_hidden: bool = False) -> list:
         meta = get_metadata(full_path)
         if not (ignore_hidden and meta.get('grouping') == 'HIDDEN'):
             library.append(meta)
+    # Stopped part-way, half a library is the wrong answer, not a smaller one:
+    # the caller is saving this over the cache. Say so rather than hand it back
+    # (`ui.was_stopped` is how a caller tells a short scan from a stopped one).
     return library
 
 

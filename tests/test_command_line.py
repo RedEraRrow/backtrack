@@ -43,6 +43,29 @@ class RunInAppTest(unittest.TestCase):
         self.assertEqual(cli.run_in_app("   ", self.library), (out.OK, ""))
         self.assertNotEqual(cli.run_in_app("nonsense", self.library)[0], out.OK)
 
+    def test_lyrics_fetch_runs_in_activity_not_on_the_screens_thread(self):
+        from backbone import tasks
+        from backtrack.lyrics import online
+        looked = []
+
+        def find(title, artist, album, duration):
+            looked.append(title)
+            return None
+        self.library[0]['duration'] = 200
+        with mock.patch.object(tasks, '_tasks', []), mock.patch.object(online, 'find', find), \
+             mock.patch('backtrack.lyrics.files.track_lyrics', lambda p: (None,)), \
+             mock.patch('backtrack.music_library.library_entry', lambda p: self.library[0]):
+            code, text = cli.run_in_app("lyrics fetch --album Inside", self.library)
+            self.assertEqual(code, out.OK)
+            self.assertIn("in the background", text)
+            job = tasks.recent()[0]
+            for _ in range(200):
+                if not job.running:
+                    break
+                import time; time.sleep(0.01)
+        self.assertEqual((job.title, job.state, looked), ("Fetching lyrics", "done", ["Only Here"]))
+        self.assertEqual(job.log, [(True, f"None found: {self.track}")])
+
 
 if __name__ == "__main__":
     unittest.main()

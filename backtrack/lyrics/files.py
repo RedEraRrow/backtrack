@@ -151,12 +151,14 @@ def import_file(audio_path: str, file_path: str, into: str | None = None,
 
 
 def write_rows(audio_path: str, entries: list, into: str | None = None,
-               desc: str = '', lang: str = 'eng') -> tuple[str, int]:
+               desc: str = '', lang: str = 'eng', alone: bool = False) -> tuple[str, int]:
     """Lyrics as (text, ms) rows written into the track's tags, replacing that
     one frame (`desc`, `lang`). `into` 'SYLT' takes the timed lines (none:
     nothing is written), 'USLT' the words alone; None decides by the rows,
     timed lines into SYLT, else USLT. A file without ID3 keeps them in its one
     lyrics tag, timed lines as LRC (which the player reads its timing from).
+    `alone`: they're the track's only lyrics, its other SYLT and USLT frames
+    gone (else plain lyrics put in would hide behind old synced ones).
     (tag, lines); ('', 0) when nothing was written."""
     from mutagen.id3 import USLT  # type: ignore[reportPrivateImportUsage]
     from backtrack.id3.tag_formats import kind, open_tags, set_text
@@ -172,6 +174,11 @@ def write_rows(audio_path: str, entries: list, into: str | None = None,
         set_text(tags, 'lyrics', [render(rows, 'lrc')])
         save()
         return 'lyrics', len(rows)
+    if alone and (timed or any(t for t, _ms in entries)):
+        audio = load_id3(audio_path)
+        audio.delall('SYLT')
+        audio.delall('USLT')
+        save_id3(audio, audio_path)
     if into == 'SYLT' or (into is None and timed):
         if not timed:
             return '', 0

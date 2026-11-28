@@ -239,8 +239,8 @@ the only thing that can be right over SSH, where the keyboard is on the *other* 
   multi-value, else v2.3**, and refuses anything that isn't an MP3. `is_placeholder_name` is what
   keeps "Various Artists" and friends out of name fields. Multi-value (#60) support and the POPM
   0-5★ ↔ 0-255 (WMP-scale) mapping live here.
-- **`id3/browser.py`**: the single-track editor UI (MP3 only; its Lyrics row opens the lyric
-  editor, `t` the trim editor), and the **sort-order engine** (`_sort_single_name` /
+- **`id3/browser.py`**: the single-track editor UI for every kind of tag (its Lyrics row opens the
+  lyric editor, `t` the trim editor; both are ID3's), and the **sort-order engine** (`_sort_single_name` /
   `_sort_candidates`): pure heuristics (initials/Celtic merges, honorific & suffix strip, spacing
   prefixes, article move, positional split, ensembles as-is, commas read from context) that offer
   ranked candidates. No name corpus: anything it gets wrong the user fixes by picking a candidate or

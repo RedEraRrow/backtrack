@@ -15,10 +15,18 @@ class LyricPaneLayoutTest(unittest.TestCase):
         self.song = lyric_pane.from_sylt([("First", 0), ("Second", 5000), ("Third", 9000)], 20.0)
 
     def test_words_start_at_the_top_with_no_divider(self):
-        self.assertEqual(_frame(self.song)[0], '│ First')
+        self.assertEqual(_frame(self.song)[0], '  First')                  # before the one sung: set in
 
     def test_no_speaker_column_without_speakers(self):
-        self.assertIn('│ Second', _frame(self.song))
+        rows = _frame(self.song)
+        self.assertIn('Second', rows)
+        self.assertIn('  Third', rows)
+        self.assertFalse(any('│' in r for r in rows))
+
+    def test_an_empty_line_until_the_first(self):
+        late = lyric_pane.from_sylt([("First", 8000), ("Second", 12000)], 20.0)
+        rows = [r for r in _frame(late) if r]                              # at 6 s, before the run-up
+        self.assertEqual(rows, ['  First'])                                # the one waiting, set in under nothing
 
     def test_speaker_column_kept_for_dialogue(self):
         beats = [lyric_pane.Beat(0, 5, speaker='Ann', text='Hello'),
@@ -64,7 +72,7 @@ class LyricPaneLayoutTest(unittest.TestCase):
 
     def test_current_line_held_on_the_centre_row(self):
         rows = _frame(self.song, centre=10)
-        self.assertEqual(rows[10 - 1], '│ Second')
+        self.assertEqual(rows[10 - 1], 'Second')
 
     def test_centre_never_pulls_the_words_up(self):
         self.assertEqual(_frame(self.song, centre=1), _frame(self.song))

@@ -2,7 +2,7 @@
 from __future__ import annotations
 import os
 from backbone import prompt
-from backbone import keys, ui
+from backbone import keys, tasks, ui
 from backbone.nav import QuitToTerminal
 from backbone.ui import Colors as C
 from backtrack.music_library import (
@@ -17,6 +17,27 @@ from backtrack.menus.activity import activity_centre
 from backtrack.menus.common import BROWSE_CATEGORIES, DEFAULT_BROWSE_MENU, _commit, _menu_header, browse_menu_keys
 from backtrack.menus.sorting import _chain_summary, _pick_chain
 from backtrack.config import setting
+
+
+def _words_setting(current: list) -> list | None:
+    """The sort-ignore words as a row each, with the comma-separated line
+    behind them on ^t. None if the user backed out."""
+    question = "Words ignored at the start of names"
+
+    def _rows():
+        rows = prompt.list_edit(question, [[w] for w in current], ("WORD",),
+                                note="One word or phrase a row.")
+        if rows is None or rows is prompt.MODE_TOGGLE:
+            return rows
+        return [w for w in (str(r[0] if isinstance(r, (list, tuple)) else r).strip() for r in rows) if w]
+
+    def _raw():
+        text = prompt.text(f"{question}, separated by commas:", default=", ".join(current))
+        if text is None or text is prompt.MODE_TOGGLE:
+            return text
+        return [w.strip() for w in text.split(",") if w.strip()]
+
+    return prompt.with_raw_fallback(_rows, _raw, label='list')
 
 
 def _handle_tag_name_preferences() -> None:
@@ -68,6 +89,11 @@ def _rescan_library(config: dict, library_ref: list) -> int:
         music_dirs(config),
         ignore_hidden=setting(config, "ignore_hidden_files"),
     )
+    if ui.was_stopped():
+        # Half a scan written over the cache would look like half the library
+        # had gone. Leave what's there; the sync picks up real changes anyway.
+        ui.show_status("Re-scan stopped. The library is as it was.")
+        return len(library_ref[0])
     save_library_cache(new_lib, _async=False)
     existing = library_ref[0]
     existing.clear()
@@ -348,7 +374,7 @@ def handle_settings(library_ref: list) -> None:
             """Right-column glyph for an on/off setting."""
             return prompt.state_glyph(setting(config, key))
 
-        _tasks = len(ui.BACKGROUND_TASKS)
+        _tasks = len(tasks.running())
         _prefs = len(config.get("tag_name_preferences") or {})
         _hist = len(get_history(limit=10 ** 9))
 
@@ -450,7 +476,7 @@ def handle_settings(library_ref: list) -> None:
 
         elif choice == "debug":
             from backbone.log import configure, log_path
-            _toggled("debug", f", writing to {log_path()}" if not config.get("debug") else "")
+            _toggled("debug", f", writing to {log_path().parent}" if not config.get("debug") else "")
             configure(bool(config.get("debug")))
 
         elif choice == "inline_art":
@@ -519,34 +545,29 @@ def handle_settings(library_ref: list) -> None:
             _pick_accents(config)
 
         elif choice == "show_early":
-            val = prompt.text("Show each line this many seconds before it's sung (0: on its first word):",
-                              default=f"{float(setting(config, 'lyrics_show_early')):g}")
-            if val is not None:
-                try:
-                    seconds = round(min(max(0.0, float(val)), 2.0), 2)
-                    config["lyrics_show_early"] = seconds
-                    ui.show_status(f"Lyrics show {seconds:g}s early.")
-                except ValueError:
-                    ui.show_status("That isn't a number.")
+            seconds = prompt.number_field("Show each line this many seconds before it's sung (0: on its first word):",
+                                          value=float(setting(config, 'lyrics_show_early')),
+                                          minimum=0.0, maximum=2.0, step=0.05, decimals=2, unit="s")
+            if seconds is not None:
+                config["lyrics_show_early"] = seconds
+                ui.show_status(f"Lyrics show {seconds:g}s early.")
 
         elif choice == "lead_in":
-            val = prompt.text("Move tapped timings this many seconds earlier, for reaction time:",
-                              default=str(config["lyric_lead_in"]))
-            if val is not None:
-                try:
-                    seconds = round(max(0.0, float(val)), 2)
-                    config["lyric_lead_in"] = seconds
-                    ui.show_status(f"Tap lead-in set to {seconds:g}s.")
-                except ValueError:
-                    ui.show_status("That isn't a number.")
+            seconds = prompt.number_field("Move tapped timings this many seconds earlier, for reaction time:",
+                                          value=float(config["lyric_lead_in"]),
+                                          minimum=0.0, maximum=5.0, step=0.05, decimals=2, unit="s")
+            if seconds is not None:
+                config["lyric_lead_in"] = seconds
+                ui.show_status(f"Tap lead-in set to {seconds:g}s.")
 
         elif choice == "scroll_bpm":
-            val = prompt.text("Scrolling text speed, in beats a minute:", default=f"{setting(config, 'scroll_bpm'):g}",
-                              allow=str.isdigit)
-            if val:
-                config["scroll_bpm"] = max(1, int(val))
-                ui.set_marquee_bpm(config["scroll_bpm"])
-                ui.show_status(f"Scrolling text at {config['scroll_bpm']} bpm.")
+            bpm = prompt.number_field("Scrolling text speed, in beats a minute:",
+                                      value=int(setting(config, 'scroll_bpm')),
+                                      minimum=1, maximum=600, unit="bpm")
+            if bpm is not None:
+                config["scroll_bpm"] = bpm
+                ui.set_marquee_bpm(bpm)
+                ui.show_status(f"Scrolling text at {bpm} bpm.")
 
         elif choice == "meta_editor":
             _toggled("show_metadata_editor")
@@ -583,10 +604,9 @@ def handle_settings(library_ref: list) -> None:
             _toggled("sort_use_tags")
 
         elif choice == "sort_words":
-            cur = ", ".join(config.get("sort_ignore_words") or [])
-            new = prompt.text("Words ignored at the start of names, separated by commas:", default=cur)
-            if new is not None:
-                config["sort_ignore_words"] = [w.strip() for w in new.split(",") if w.strip()]
+            words = _words_setting(config.get("sort_ignore_words") or [])
+            if words is not None:
+                config["sort_ignore_words"] = words
 
         elif choice == "music_dirs":
             _music_dirs_menu(config, library_ref)

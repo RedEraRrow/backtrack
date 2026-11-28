@@ -58,6 +58,9 @@ keys.define("lyrics_lines", "Lyrics editor: lines", [
     ("air_dir", ("k",), "dead air ↔ direction"),
     ("kind", ("x",), "direction kind"),
     ("fill_gaps", ("r",), "fill gaps"),
+    ("shift_all", ("o",), "shift every line by an amount"),
+    ("clear", ("z",), "clear the timings of the marked lines, or this one"),
+    ("clear_all", ("Z",), "clear every timing"),
     ("overlay", ("m",), "import or remove the markdown"),
     ("commit_dirs", ("M",), "commit stage directions"),
     ("credits", ("c",), "add credits"),
@@ -74,11 +77,13 @@ keys.define("lyrics_words", "Lyrics editor: words", [
 ], within=("lyrics", "global"))
 keys.define("lyrics_tap", "Lyrics editor: tap sync", [
     ("stamp", ("SPACE", "ENTER"), "stamp the line"),
-    ("back_025", ("LEFT",), "earlier 0.25s"),
-    ("fwd_025", ("RIGHT",), "later 0.25s"),
-    ("back_01", (",",), "earlier 0.1s"),
-    ("fwd_01", (".",), "later 0.1s"),
-    ("play", ("p",), "play / pause"),
+    ("back_5", ("LEFT",), "back 5s"),
+    ("fwd_5", ("RIGHT",), "forward 5s"),
+    ("back_1", (",",), "back 1s"),
+    ("fwd_1", (".",), "forward 1s"),
+    ("line_back", ("\x02",), "back a line, to tap it again"),
+    ("skip", ("\x0e",), "skip the line, untapped"),
+    ("play", ("p", "\x10"), "play / pause"),
     ("save", ("s",), "save"),
     ("undo", ("u",), "undo"),
     ("back", ("ESC",), "done"),
@@ -117,11 +122,12 @@ K = keys.label
 _shown_pairs: list = []      # the hint pairs of the last footer drawn, for its clicks
 
 
-def _hint_lines(pairs) -> list[str]:
+def _hint_lines(pairs, transport: bool = True) -> list[str]:
     """The footer's hint lines, remembering their pairs so a click on one
-    replays the bound key (shown_hint_pairs)."""
-    _shown_pairs[:] = _promptmod.chrome_hint_pairs(pairs)
-    return _promptmod.chrome_hint_lines(pairs)
+    replays the bound key (shown_hint_pairs). `transport` False: the
+    background player's keys left out (tap sync has them)."""
+    _shown_pairs[:] = _promptmod.chrome_hint_pairs(pairs, transport=transport)
+    return _promptmod.chrome_hint_lines(pairs, transport=transport)
 
 
 def shown_hint_pairs() -> list:
@@ -332,7 +338,9 @@ def _draw(segs, cursor, seg_cursor, mode, prev_mode, selected, viewport,
             pairs += [(K('lyrics.save'), 'save'), (K('lyrics.back'), 'leave review'), (K('lyrics.quit'), 'quit')]
         elif show_hints:
             pairs = [(K('lyrics.up', 'lyrics.down'), 'navigate'), (K('lyrics.back_025', 'lyrics.fwd_025'), '±0.25s'),
-                     (K('lyrics.back_01', 'lyrics.fwd_01'), '±0.1s'), (K('lyrics.back_1', 'lyrics.fwd_1'), '±1s')]
+                     (K('lyrics.back_01', 'lyrics.fwd_01'), '±0.1s'), (K('lyrics.back_1', 'lyrics.fwd_1'), '±1s'),
+                     (K('lyrics_lines.shift_all'), 'shift all'),
+                     (K('lyrics_lines.clear', 'lyrics_lines.clear_all'), 'clear timing/all')]
             if source == SOURCE_TRANSCRIPT: pairs.append((K('lyrics_lines.words'), 'words'))
             if _HAS_AUDIO:                    pairs.append((K('lyrics_lines.tap'), 'tap sync'))
             if _HAS_AUDIO:                    pairs.append((K('lyrics_lines.audition'), 'audition'))
@@ -463,18 +471,20 @@ def _draw_tap(B, avail, cursor, hit_map, indent, mode, n, out, play_pos, playing
         txt  = ui.truncate_text(seg["text"].strip(), budget)
         return f"{ptr} {ts}   {col}{txt}{C.RESET}"
 
-    # Build footer first so its actual height governs padding. The hints go
-    # through the shared chrome so the transport keys the editor already
-    # handles (^P/^N/^B/^O) are actually advertised while audio is playing.
+    # Build footer first so its actual height governs padding. Tap sync takes
+    # the transport keys (^P/^N/^B) for its own audio, so the shared chrome's
+    # background-player hints are left out and these say what they do here.
     footer: list[str] = [sep]
-    pairs: list[tuple[str, str]] = [(K('lyrics_tap.stamp'), 'mark')]
-    if cursor > 0: pairs += [(K('lyrics_tap.back_025', 'lyrics_tap.fwd_025'), '±0.25s'),
-                             (K('lyrics_tap.back_01', 'lyrics_tap.fwd_01'), '±0.1s')]
+    pairs: list[tuple[str, str]] = [(K('lyrics_tap.stamp'), 'mark'),
+                                    (K('lyrics_tap.back_5', 'lyrics_tap.fwd_5'), '±5s'),
+                                    (K('lyrics_tap.back_1', 'lyrics_tap.fwd_1'), '±1s')]
+    if cursor > 0: pairs.append((K('lyrics_tap.line_back'), 'back a line'))
+    if cursor < n - 1: pairs.append((K('lyrics_tap.skip'), 'skip line'))
     pairs.append((K('lyrics_tap.play'), 'pause' if playing else 'play'))
     pairs.append((K('lyrics_tap.save'), 'save'))
     if undo_depth: pairs.append((K('lyrics_tap.undo'), f'undo ×{undo_depth}'))
     pairs += [(K('lyrics_tap.back'), 'done'), (K('lyrics_tap.quit'), 'quit')]
-    footer.extend(_hint_lines(pairs))
+    footer.extend(_hint_lines(pairs, transport=False))
 
     TAP_ROWS = 9  # 3 content lines + 4 blank spacers + progress + blank
     n_body   = max(0, avail - 2 - len(footer))   # 2 header rows (title + rule)
@@ -746,10 +756,6 @@ def _draw_lines(B, HEADER, PREFIX_W, _compose, _rhs, avail, cursor, footer, hit_
             is_air  = seg.get('kind') == 'dead_air'
             is_sdir = seg.get('kind') == 'stage_dir'
 
-            prev_seg = segs[si - 1] if si > 0 else None
-            overlap  = (prev_seg is not None and s_t is not None
-                        and prev_seg.get('end') is not None
-                        and s_t < prev_seg['end'])
             word_overlap = False
             if not is_air and not is_sdir:
                 ws = seg.get('words', [])
@@ -763,7 +769,6 @@ def _draw_lines(B, HEADER, PREFIX_W, _compose, _rhs, avail, cursor, footer, hit_
             chk  = f"{C.OK}✔{C.RESET}" if is_sel else " "
 
             flags: list[tuple[str, str]] = []
-            if overlap:      flags.append((C.WARN, "! overlap"))
             if word_overlap: flags.append((C.WARN, "! words"))
             if md_quality is not None and not is_air and not is_sdir:
                 _mq = md_quality.get(si)
